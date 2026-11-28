@@ -99,8 +99,33 @@ if [ -z "$(trap -p DEBUG)" ]; then
 fi
 
 if [ "${LUNE_SSH_WRAPPER:-1}" != 0 ] && ! declare -F ssh >/dev/null 2>&1 && ! alias ssh >/dev/null 2>&1; then
+    __lune_ssh_seq=0
     ssh() {
-        if [ "${TERM:-}" = "xterm-kitty" ]; then
+        local use_mux=0 sock="" arg="" status=0
+        if [ -t 0 ] && [ -t 1 ] && [ -n "${LUNE_SSH_SOCK_DIR:-}" ]; then
+            use_mux=1
+            for arg in "$@"; do
+                case "$arg" in
+                    --) break ;;
+                    -V|-G|-O|-S|-W|-N|-Q|-O*|-S*|-W*|-Q*) use_mux=0; break ;;
+                    ControlPath=*|ControlMaster=*|*ControlPath=*|*ControlMaster=*) use_mux=0; break ;;
+                esac
+            done
+        fi
+        if [ "$use_mux" = 1 ]; then
+            __lune_ssh_seq=$((__lune_ssh_seq + 1))
+            sock="${LUNE_SSH_SOCK_DIR}/p${LUNE_PANE_ID:-0}-${__lune_ssh_seq}.sock"
+            rm -f "$sock" 2>/dev/null
+            if [ "${TERM:-}" = "xterm-kitty" ]; then
+                TERM=xterm-256color command ssh -o ControlMaster=auto -o "ControlPath=${sock}" -o ControlPersist=no "$@"
+                status=$?
+            else
+                command ssh -o ControlMaster=auto -o "ControlPath=${sock}" -o ControlPersist=no "$@"
+                status=$?
+            fi
+            rm -f "$sock" 2>/dev/null
+            return "$status"
+        elif [ "${TERM:-}" = "xterm-kitty" ]; then
             TERM=xterm-256color command ssh "$@"
         else
             command ssh "$@"
@@ -200,8 +225,33 @@ else
 fi
 
 if [[ "${LUNE_SSH_WRAPPER:-1}" != 0 ]] && (( ! $+functions[ssh] && ! $+aliases[ssh] )); then
+    __lune_ssh_seq=0
     ssh() {
-        if [[ "${TERM:-}" == "xterm-kitty" ]]; then
+        local use_mux=0 sock="" arg="" ret=0
+        if [[ -t 0 && -t 1 && -n "${LUNE_SSH_SOCK_DIR:-}" ]]; then
+            use_mux=1
+            for arg in "$@"; do
+                case "$arg" in
+                    --) break ;;
+                    -V|-G|-O|-S|-W|-N|-Q|-O*|-S*|-W*|-Q*) use_mux=0; break ;;
+                    ControlPath=*|ControlMaster=*|*ControlPath=*|*ControlMaster=*) use_mux=0; break ;;
+                esac
+            done
+        fi
+        if (( use_mux )); then
+            (( __lune_ssh_seq += 1 ))
+            sock="${LUNE_SSH_SOCK_DIR}/p${LUNE_PANE_ID:-0}-${__lune_ssh_seq}.sock"
+            command rm -f "$sock" 2>/dev/null
+            if [[ "${TERM:-}" == "xterm-kitty" ]]; then
+                TERM=xterm-256color command ssh -o ControlMaster=auto -o "ControlPath=${sock}" -o ControlPersist=no "$@"
+                ret=$?
+            else
+                command ssh -o ControlMaster=auto -o "ControlPath=${sock}" -o ControlPersist=no "$@"
+                ret=$?
+            fi
+            command rm -f "$sock" 2>/dev/null
+            return $ret
+        elif [[ "${TERM:-}" == "xterm-kitty" ]]; then
             TERM=xterm-256color command ssh "$@"
         else
             command ssh "$@"
@@ -253,8 +303,38 @@ if functions -q fish_prompt; and not functions -q __lune_orig_fish_prompt
 end
 
 if test "$LUNE_SSH_WRAPPER" != 0; and not functions -q ssh
+    set -g __lune_ssh_seq 0
     function ssh --wraps=ssh
-        if test "$TERM" = "xterm-kitty"
+        set -l use_mux 0
+        if isatty stdin; and isatty stdout; and set -q LUNE_SSH_SOCK_DIR; and test -n "$LUNE_SSH_SOCK_DIR"
+            set use_mux 1
+            for arg in $argv
+                if test "$arg" = "--"
+                    break
+                end
+                if string match -rq '^(-[VGOSWNQ]|.*Control(Path|Master)=)' -- "$arg"
+                    set use_mux 0
+                    break
+                end
+            end
+        end
+        if test "$use_mux" = 1
+            set -g __lune_ssh_seq (math "$__lune_ssh_seq + 1")
+            set -l pane_id "$LUNE_PANE_ID"
+            if test -z "$pane_id"
+                set pane_id 0
+            end
+            set -l sock "$LUNE_SSH_SOCK_DIR/p$pane_id-$__lune_ssh_seq.sock"
+            command rm -f "$sock" 2>/dev/null
+            if test "$TERM" = "xterm-kitty"
+                TERM=xterm-256color command ssh -o ControlMaster=auto -o "ControlPath=$sock" -o ControlPersist=no $argv
+            else
+                command ssh -o ControlMaster=auto -o "ControlPath=$sock" -o ControlPersist=no $argv
+            end
+            set -l ret $status
+            command rm -f "$sock" 2>/dev/null
+            return $ret
+        else if test "$TERM" = "xterm-kitty"
             TERM=xterm-256color command ssh $argv
         else
             command ssh $argv
@@ -274,7 +354,28 @@ if not ("LUNE_SHELL_INTEGRATION_LOADED" in $env) {
 }
 
 def --wrapped ssh [...args] {
-    if ($env.LUNE_SSH_WRAPPER? != "0") and ($env.TERM? == "xterm-kitty") {
+    let skip_mux = ($env.LUNE_SSH_WRAPPER? == "0") or (($env.LUNE_SSH_SOCK_DIR? | default "") == "") or ($args | any { |a|
+        let s = ($a | into string)
+        ($s =~ '^-[VGOSWNQ]') or ($s =~ 'Control(Path|Master)=')
+    })
+    let term_override = ($env.LUNE_SSH_WRAPPER? != "0") and ($env.TERM? == "xterm-kitty")
+    if not $skip_mux {
+        let pane_id = ($env.LUNE_PANE_ID? | default "0")
+        let stamp = (date now | format date "%s%f")
+        let sock = $"($env.LUNE_SSH_SOCK_DIR)/p($pane_id)-($stamp).sock"
+        let mux_args = ["-o", "ControlMaster=auto", "-o", $"ControlPath=($sock)", "-o", "ControlPersist=no", ...$args]
+        try {
+            if $term_override {
+                with-env { TERM: "xterm-256color" } { ^ssh ...$mux_args }
+            } else {
+                ^ssh ...$mux_args
+            }
+        } catch { |err|
+            try { rm -f $sock }
+            error make $err
+        }
+        try { rm -f $sock }
+    } else if $term_override {
         with-env { TERM: "xterm-256color" } { ^ssh ...$args }
     } else {
         ^ssh ...$args
@@ -444,7 +545,7 @@ fn append_terminfo_dir(existing: Option<&OsStr>, dir: &Path) -> OsString {
     }
 }
 
-fn runtime_base() -> PathBuf {
+pub(super) fn runtime_base() -> PathBuf {
     if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

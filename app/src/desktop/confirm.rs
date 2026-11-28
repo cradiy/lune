@@ -17,7 +17,15 @@ pub(super) enum ConfirmTarget {
     CloseWindow,
     CloseTab(usize),
     ClosePane(PaneId),
-    Paste { pane: PaneId, text: String },
+    Paste {
+        pane: PaneId,
+        text: String,
+    },
+    DeleteRemote {
+        pane: PaneId,
+        path: String,
+        is_dir: bool,
+    },
 }
 
 impl ConfirmTarget {
@@ -27,6 +35,7 @@ impl ConfirmTarget {
             Self::CloseTab(_) => "Close Tab",
             Self::ClosePane(_) => "Close Pane",
             Self::Paste { .. } => "Confirm Paste",
+            Self::DeleteRemote { .. } => "Delete Remote Item",
         }
     }
 
@@ -61,7 +70,7 @@ pub(super) struct Dialog {
 impl Dialog {
     pub(super) fn new(target: ConfirmTarget, message: String) -> Self {
         let selected = match target {
-            ConfirmTarget::Paste { .. } => Button::No,
+            ConfirmTarget::Paste { .. } | ConfirmTarget::DeleteRemote { .. } => Button::No,
             _ => Button::Yes,
         };
         Self {

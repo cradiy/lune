@@ -281,6 +281,15 @@ impl Client {
         self.new_tab_with_options(cwd, None, None)
     }
 
+    pub(super) fn new_ssh_tab(&mut self, spec: super::ssh::SshLaunchSpec) -> Result<()> {
+        let id = self.allocate_pane_id()?;
+        let sock = super::ssh::ensure_socket_dir()
+            .ok()
+            .map(|dir| dir.join(format!("p{id}-1.sock")));
+        let argv = spec.build_argv(sock.as_deref());
+        self.new_tab_with_allocated_id(id, None, None, Some(&argv))
+    }
+
     pub(super) fn new_tab_with_options(
         &mut self,
         cwd: Option<PathBuf>,
@@ -288,6 +297,16 @@ impl Client {
         program: Option<&[std::ffi::OsString]>,
     ) -> Result<()> {
         let id = self.allocate_pane_id()?;
+        self.new_tab_with_allocated_id(id, cwd, custom_title, program)
+    }
+
+    fn new_tab_with_allocated_id(
+        &mut self,
+        id: PaneId,
+        cwd: Option<PathBuf>,
+        custom_title: Option<String>,
+        program: Option<&[std::ffi::OsString]>,
+    ) -> Result<()> {
         let size = self.window.inner_size();
         let scale = self.window.scale_factor();
         let metrics = self.painter.metrics();
@@ -312,6 +331,7 @@ impl Client {
         let area = content_rect(
             size,
             left_bar_width,
+            0,
             top_bar_height,
             bar_height,
             padding,
@@ -361,7 +381,10 @@ impl Client {
             return;
         }
         self.dragging_divider = None;
+        self.ssh_browser_resize_drag = None;
         let old = &mut self.tabs[self.active];
+        old.ssh_browser.hovered = None;
+        old.ssh_browser.focused = false;
         old.focused_pane_mut().focus(false);
         for pane in &mut old.panes {
             pane.active = false;
@@ -374,6 +397,7 @@ impl Client {
     }
 
     pub(super) fn activate_tab(&mut self) {
+        self.recompute_active_content_area();
         let cell = self.painter.metrics().cell;
         let divider = self.divider_thickness();
         let gutter = self.block_gutter();
@@ -402,6 +426,14 @@ impl Client {
         }
         self.update_window_title();
         self.reflow_tab_bar();
+        if self.ssh_browser().open {
+            self.sync_ssh_browser_session(false);
+        }
+        if self.ssh_browser().prompt.is_some() {
+            self.window.set_ime_allowed(self.focused);
+        }
+        self.overlay_ime_area.invalidate();
+        self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
         self.painter.invalidate_overlay();
         self.update_cursor_icon();
@@ -453,6 +485,9 @@ impl Client {
             return;
         }
         let removed = self.tabs.remove(index);
+        if let Some(session) = removed.ssh_browser.session {
+            self.disconnect_unused_ssh_session(&session.key());
+        }
         for pane in removed.panes {
             self.painter.remove_pane(pane.id);
         }
@@ -672,6 +707,7 @@ impl Client {
         match action {
             TitlebarAction::CommandPalette | TitlebarAction::CommandBar => self.open_palette(),
             TitlebarAction::ToggleSidebar => self.toggle_tab_sidebar(),
+            TitlebarAction::ToggleSshBrowser => self.toggle_ssh_browser(),
             TitlebarAction::NewTab | TitlebarAction::SidebarNewTab => {
                 if let Err(error) = self.new_tab() {
                     log::warn!("Could not open a terminal tab: {error}");
@@ -766,6 +802,7 @@ impl Client {
             if modern { 0 } else { self.tabs.len() },
             |index| self.tabs[index].label(),
         );
+        self.reflow_ssh_browser();
     }
 
     pub(super) fn sync_tab_animator(&mut self) {

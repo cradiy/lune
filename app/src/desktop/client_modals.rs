@@ -71,6 +71,8 @@ impl Client {
         };
         self.command_palette = Some(CommandPalette::new(&ctx));
         self.window.set_ime_allowed(self.focused);
+        self.overlay_ime_area.invalidate();
+        self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
         self.painter.invalidate_overlay();
         self.update_cursor_icon();
@@ -86,6 +88,8 @@ impl Client {
         self.context_menu = None;
         self.command_palette = Some(CommandPalette::for_rename_tab(index, initial));
         self.window.set_ime_allowed(self.focused);
+        self.overlay_ime_area.invalidate();
+        self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
         self.painter.invalidate_overlay();
         self.update_cursor_icon();
@@ -117,11 +121,12 @@ impl Client {
             if restore_theme && let Some(saved) = cmd_palette.theme_restore {
                 self.apply_theme_preference(saved);
             }
+            self.overlay_ime_area.invalidate();
             let pane = self.tabs[self.active].focused_pane_mut();
             pane.invalidate_ime_area();
             self.window
                 .set_ime_allowed(self.focused && pane.allows_ime());
-            pane.update_ime_area();
+            self.sync_active_ime_area();
             self.painter.invalidate_overlay();
             self.update_cursor_icon();
             self.window.request_redraw();
@@ -261,6 +266,7 @@ impl Client {
 
         if changed {
             self.sync_palette_theme_preview();
+            self.sync_active_ime_area();
             self.painter.invalidate_overlay();
             self.window.request_redraw();
         }
@@ -348,6 +354,34 @@ impl Client {
                 }
                 self.painter.invalidate_overlay();
                 self.window.request_redraw();
+            }
+            PaletteAction::OpenSshConnect => {
+                let active_session = self.detect_tab_ssh_session(self.active);
+                let hosts = super::ssh::load_ssh_config_hosts();
+                let entries = palette::build_ssh_connect_entries(active_session.as_ref(), &hosts);
+                if let Some(cmd_palette) = &mut self.command_palette {
+                    cmd_palette.push_submenu("SSH Connect", entries, 0);
+                }
+                self.painter.invalidate_overlay();
+                self.window.request_redraw();
+            }
+            PaletteAction::ConnectSsh(spec) => {
+                self.close_palette(true);
+                self.launch_ssh_tab(spec);
+            }
+            PaletteAction::ConnectSshCustom => {
+                let raw = self
+                    .command_palette
+                    .as_ref()
+                    .map(|palette| palette.query.trim().to_owned())
+                    .unwrap_or_default();
+                self.close_palette(true);
+                match super::ssh::SshLaunchSpec::parse_user_input(&raw) {
+                    Some(spec) => self.launch_ssh_tab(spec),
+                    None => {
+                        self.show_notice(NoticeKind::Warning, "Enter an SSH host to connect".into())
+                    }
+                }
             }
             PaletteAction::SetScrollbar(policy) => {
                 self.close_palette(true);
@@ -813,6 +847,10 @@ impl Client {
                 }
             }
             MenuAction::DuplicateTab(index) => {
+                if let Some(session) = self.detect_tab_ssh_session(index) {
+                    self.launch_ssh_tab(super::ssh::SshLaunchSpec::from_session(&session));
+                    return;
+                }
                 let cwd = self
                     .tabs
                     .get(index)
@@ -852,6 +890,42 @@ impl Client {
             MenuAction::SetTabPosition(position) => {
                 self.set_tab_position(position);
             }
+            MenuAction::SshOpenDir(path) => {
+                self.request_ssh_list_dir(Some(path), true);
+            }
+            MenuAction::SshNewTab => {
+                self.new_tab_from_current_ssh_or_picker();
+            }
+            MenuAction::SshConnect => {
+                self.open_ssh_connect_palette();
+            }
+            MenuAction::SshUpload => {
+                self.open_ssh_upload_picker();
+            }
+            MenuAction::SshNewFolder => {
+                self.toggle_ssh_new_folder_prompt();
+            }
+            MenuAction::SshRename { path, name } => {
+                self.start_ssh_rename(path, name);
+            }
+            MenuAction::SshDownload { path, is_dir } => {
+                self.enqueue_ssh_download(path, is_dir);
+            }
+            MenuAction::SshCdHere(path) => {
+                self.ssh_cd_in_terminal(&path);
+            }
+            MenuAction::SshCopyPath(path) => {
+                self.ssh_copy_path(path);
+            }
+            MenuAction::SshInsertPath(path) => {
+                self.ssh_insert_path_in_terminal(&path);
+            }
+            MenuAction::SshDelete { path, is_dir } => {
+                self.prompt_ssh_delete(path, is_dir);
+            }
+            MenuAction::SshRefresh => {
+                self.sync_ssh_browser_session(true);
+            }
         }
     }
 
@@ -890,11 +964,12 @@ impl Client {
 
     pub(super) fn dismiss_confirm(&mut self) {
         if self.confirm.take().is_some() {
+            self.overlay_ime_area.invalidate();
             let pane = self.tabs[self.active].focused_pane_mut();
             pane.invalidate_ime_area();
             self.window
                 .set_ime_allowed(self.focused && pane.allows_ime());
-            pane.update_ime_area();
+            self.sync_active_ime_area();
             self.painter.invalidate_overlay();
             self.update_cursor_icon();
             self.window.request_redraw();
@@ -948,6 +1023,9 @@ impl Client {
                     .set_ime_allowed(self.focused && focused_pane.allows_ime());
                 focused_pane.update_ime_area();
                 self.window.request_redraw();
+            }
+            confirm::ConfirmTarget::DeleteRemote { pane, path, is_dir } => {
+                self.execute_ssh_delete(pane, path, is_dir);
             }
         }
     }

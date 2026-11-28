@@ -9,7 +9,8 @@ use super::selection::{SelectionKind, block_range, cell_range, line_span};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     Move(Motion),
-    Scroll(isize),
+    /// Simulated mouse-wheel scroll (`true` = up, `false` = down).
+    Scroll(bool),
     TopPrefix,
     Visual(VisualKind),
     InnerOrExit,
@@ -127,6 +128,10 @@ impl Mode {
     pub(super) fn clear_visual(&mut self) {
         self.visual = None;
         self.cancel_pending();
+    }
+
+    pub(super) fn has_visual(&self) -> bool {
+        self.visual.is_some()
     }
 
     pub(super) fn cancel_pending(&mut self) {

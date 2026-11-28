@@ -14,6 +14,7 @@ use super::font::FontMetrics;
 use super::scrollbar::ScrollbarPolicy;
 use super::shortcuts::{Action, Keymap, Scroll, Zoom};
 use super::split::{Axis, Direction as SplitDirection};
+use super::ssh::{SshConfigHost, SshLaunchSpec, SshSession};
 use super::theme::Preference as ThemePreference;
 
 pub(super) const MAX_VISIBLE_ROWS: usize = 10;
@@ -36,6 +37,9 @@ pub(super) enum PaletteAction {
     JumpToRow(usize),
     OpenScrollbar,
     SetScrollbar(ScrollbarPolicy),
+    OpenSshConnect,
+    ConnectSsh(SshLaunchSpec),
+    ConnectSshCustom,
     ApplyTabTitle(usize),
     ResetTabTitle,
 }
@@ -139,6 +143,24 @@ impl CommandPalette {
             stack: Vec::new(),
             theme_restore: None,
             rename_tab: Some(tab_index),
+        };
+        palette.refilter();
+        palette
+    }
+
+    pub(super) fn for_ssh_connect(entries: Vec<PaletteEntry>) -> Self {
+        let mut palette = Self {
+            query: String::new(),
+            preedit: String::new(),
+            breadcrumb: Some("SSH Connect"),
+            entries,
+            filtered: Vec::new(),
+            selected: 0,
+            hovered: None,
+            scroll: 0,
+            stack: Vec::new(),
+            theme_restore: None,
+            rename_tab: None,
         };
         palette.refilter();
         palette
@@ -313,6 +335,18 @@ impl CommandPalette {
             self.hovered = None;
             return;
         }
+        if self.breadcrumb == Some("SSH Connect") {
+            self.entries
+                .retain(|entry| entry.action != PaletteAction::ConnectSshCustom);
+            let raw = self.query.trim();
+            if !raw.is_empty() {
+                self.entries.push(PaletteEntry::new(
+                    PaletteAction::ConnectSshCustom,
+                    format!("Connect: {raw}"),
+                    "New SSH tab",
+                ));
+            }
+        }
         let query = self.query.trim().to_ascii_lowercase();
         if query.is_empty() {
             self.filtered.extend(0..self.entries.len());
@@ -321,7 +355,13 @@ impl CommandPalette {
                 .entries
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, entry)| fuzzy_score(&entry.search_key, &query).map(|s| (s, idx)))
+                .filter_map(|(idx, entry)| {
+                    if entry.action == PaletteAction::ConnectSshCustom {
+                        Some((-1, idx))
+                    } else {
+                        fuzzy_score(&entry.search_key, &query).map(|s| (s, idx))
+                    }
+                })
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             self.filtered.extend(scored.into_iter().map(|(_, idx)| idx));
@@ -330,6 +370,34 @@ impl CommandPalette {
         self.scroll = 0;
         self.hovered = None;
     }
+}
+
+pub(super) fn build_ssh_connect_entries(
+    active_session: Option<&SshSession>,
+    hosts: &[SshConfigHost],
+) -> Vec<PaletteEntry> {
+    let mut entries = Vec::with_capacity(hosts.len() + 1);
+    if let Some(session) = active_session {
+        let label = session.display_host();
+        let mut entry = PaletteEntry::new(
+            PaletteAction::ConnectSsh(SshLaunchSpec::from_session(session)),
+            format!("Duplicate: {label}"),
+            "Clone current SSH session",
+        );
+        entry.search_key = format!("duplicate clone {label}").to_ascii_lowercase();
+        entries.push(entry);
+    }
+    for host in hosts {
+        let detail = host.detail();
+        let mut entry = PaletteEntry::new(
+            PaletteAction::ConnectSsh(SshLaunchSpec::from_alias(host.alias.clone())),
+            host.alias.clone(),
+            detail.clone(),
+        );
+        entry.search_key = format!("{} {}", host.alias, detail).to_ascii_lowercase();
+        entries.push(entry);
+    }
+    entries
 }
 
 pub(super) fn build_theme_entries(names: Vec<String>) -> Vec<PaletteEntry> {
@@ -506,6 +574,11 @@ fn build_root_entries(ctx: &PaletteContext<'_>) -> Vec<PaletteEntry> {
         },
     ));
     entries.push(PaletteEntry::new(
+        PaletteAction::OpenSshConnect,
+        "Connect SSH host",
+        "New SSH tab >",
+    ));
+    entries.push(PaletteEntry::new(
         PaletteAction::OpenTabPosition,
         "Tab layout",
         match ctx.tab_position {
@@ -567,6 +640,7 @@ fn build_root_entries(ctx: &PaletteContext<'_>) -> Vec<PaletteEntry> {
             "Toggle sidebar",
             ctx.mode == TerminalMode::Modern && ctx.tab_position == TabPosition::Left,
         ),
+        (Action::ToggleSshBrowser, "Toggle SSH file browser", true),
         (Action::Search, "Search terminal", true),
         (Action::Hints, "Quick select (Hints)", true),
         (Action::ToggleVi, "Toggle Vi mode", true),

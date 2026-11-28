@@ -2,6 +2,7 @@ mod blocks;
 mod chrome;
 mod modals;
 mod overlays;
+mod ssh_browser;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -12,6 +13,7 @@ use lune_terminal::{
     CellPosition, CellText, Color, CursorShape, DisplayUnit, HyperlinkId, PaletteEntry,
     PixelPosition, PixelSize, Rgb, SizedTextRow, Style, Underline,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::gpu::{create_quad_pipeline, linear_colors, write_instances};
 use crate::{PixelRect, PresentationFrame, PresentationStyle, PresentedCursor};
@@ -894,29 +896,20 @@ impl TextRenderer {
         text: &'a str,
         max_w: u32,
     ) -> (std::borrow::Cow<'a, str>, u32) {
-        let measured = self.font.measure_text(metrics, text);
-        if measured <= max_w {
-            return (std::borrow::Cow::Borrowed(text), measured);
-        }
-        let ellipsis = "...";
-        let ellipsis_w = self.font.measure_text(metrics, ellipsis);
-        let budget = max_w.saturating_sub(ellipsis_w);
-        let mut boundaries: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
-        boundaries.push(text.len());
-        let mut lo = 0usize;
-        let mut hi = boundaries.len() - 1;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if self.font.measure_text(metrics, &text[..boundaries[mid]]) <= budget {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        let end = boundaries[lo];
-        let truncated = format!("{}{ellipsis}", text[..end].trim_end());
-        let width = self.font.measure_text(metrics, &truncated).min(max_w);
-        (std::borrow::Cow::Owned(truncated), width)
+        truncate_head_by_width(text, max_w, |sample| {
+            self.font.measure_text(metrics, sample)
+        })
+    }
+
+    fn truncate_tail_to_width_with<'a>(
+        &mut self,
+        metrics: FontMetrics,
+        text: &'a str,
+        max_w: u32,
+    ) -> (std::borrow::Cow<'a, str>, u32) {
+        truncate_tail_by_width(text, max_w, |sample| {
+            self.font.measure_text(metrics, sample)
+        })
     }
 
     fn truncate_to_width<'a>(
@@ -957,6 +950,36 @@ impl TextRenderer {
         }
         let metrics = self.chrome_metrics;
         let (display, text_w) = self.truncate_to_width_with(metrics, text, limit);
+        if let Some(width) = NonZeroU32::new(text_w.min(limit)) {
+            self.glyph(
+                PixelRect {
+                    origin,
+                    size: PixelSize {
+                        width,
+                        height: metrics.cell.height,
+                    },
+                },
+                &display,
+                CHROME_LABEL_CACHE,
+                color,
+                1.0,
+            );
+        }
+    }
+
+    fn clamped_chrome_tail_text(
+        &mut self,
+        origin: PixelPosition,
+        max_w: u32,
+        text: &str,
+        color: Rgb,
+    ) {
+        let limit = max_w.min(ATLAS_SIDE as u32);
+        if limit == 0 {
+            return;
+        }
+        let metrics = self.chrome_metrics;
+        let (display, text_w) = self.truncate_tail_to_width_with(metrics, text, limit);
         if let Some(width) = NonZeroU32::new(text_w.min(limit)) {
             self.glyph(
                 PixelRect {
@@ -1704,5 +1727,134 @@ fn horizontal(rect: PixelRect, y: u32, height: u32) -> PixelRect {
             width: rect.size.width,
             height: NonZeroU32::new(height).unwrap(),
         },
+    }
+}
+
+fn truncate_head_by_width<'a>(
+    text: &'a str,
+    max_w: u32,
+    mut measure: impl FnMut(&str) -> u32,
+) -> (std::borrow::Cow<'a, str>, u32) {
+    let measured = measure(text);
+    if measured <= max_w {
+        return (std::borrow::Cow::Borrowed(text), measured);
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_w = measure(ELLIPSIS);
+    if max_w < ellipsis_w {
+        return (std::borrow::Cow::Borrowed(""), 0);
+    }
+    let mut boundaries: Vec<usize> = text.grapheme_indices(true).map(|(idx, _)| idx).collect();
+    boundaries.push(text.len());
+    let mut candidate = String::with_capacity(text.len().min(128) + ELLIPSIS.len());
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        candidate.clear();
+        candidate.push_str(text[..boundaries[mid]].trim_end());
+        candidate.push_str(ELLIPSIS);
+        if measure(&candidate) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    candidate.clear();
+    candidate.push_str(text[..boundaries[lo]].trim_end());
+    candidate.push_str(ELLIPSIS);
+    let width = measure(&candidate).min(max_w);
+    (std::borrow::Cow::Owned(candidate), width)
+}
+
+fn truncate_tail_by_width<'a>(
+    text: &'a str,
+    max_w: u32,
+    mut measure: impl FnMut(&str) -> u32,
+) -> (std::borrow::Cow<'a, str>, u32) {
+    let measured = measure(text);
+    if measured <= max_w {
+        return (std::borrow::Cow::Borrowed(text), measured);
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_w = measure(ELLIPSIS);
+    if max_w < ellipsis_w {
+        return (std::borrow::Cow::Borrowed(""), 0);
+    }
+    let mut boundaries: Vec<usize> = text.grapheme_indices(true).map(|(idx, _)| idx).collect();
+    boundaries.push(text.len());
+    let mut candidate = String::with_capacity(text.len().min(128) + ELLIPSIS.len());
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        candidate.clear();
+        candidate.push_str(ELLIPSIS);
+        candidate.push_str(text[boundaries[mid]..].trim_start());
+        if measure(&candidate) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    candidate.clear();
+    candidate.push_str(ELLIPSIS);
+    candidate.push_str(text[boundaries[lo]..].trim_start());
+    let width = measure(&candidate).min(max_w);
+    (std::borrow::Cow::Owned(candidate), width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{truncate_head_by_width, truncate_tail_by_width};
+
+    fn proportional_width(text: &str) -> u32 {
+        text.chars()
+            .map(|ch| match ch {
+                'i' | 'l' | ' ' => 4,
+                '…' => 8,
+                c if !c.is_ascii() => 14,
+                _ => 8,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn head_and_tail_truncation_fit_exact_pixel_budget_without_premature_clipping() {
+        // Fits exact pixel width: neither helper should truncate.
+        let sample = "iii/lll/项目";
+        let exact_w = proportional_width(sample);
+        assert_eq!(
+            truncate_head_by_width(sample, exact_w, proportional_width),
+            (std::borrow::Cow::Borrowed(sample), exact_w)
+        );
+        assert_eq!(
+            truncate_tail_by_width(sample, exact_w, proportional_width),
+            (std::borrow::Cow::Borrowed(sample), exact_w)
+        );
+
+        // Head truncation uses a single ellipsis and reclaims trailing spaces.
+        let (head, head_w) = truncate_head_by_width("fish   /project/lune", 64, proportional_width);
+        assert_eq!(head, "fish   /p…");
+        assert!(head_w <= 64);
+
+        // Tail truncation keeps the longest suffix fitting the pixel budget.
+        let (tail, tail_w) = truncate_tail_by_width("/very/long/path/lune", 84, proportional_width);
+        assert_eq!(tail, "…/path/lune");
+        assert_eq!(tail_w, 84);
+        let (tail_tight, tail_tight_w) =
+            truncate_tail_by_width("/very/long/path/lune", 80, proportional_width);
+        assert_eq!(tail_tight, "…path/lune");
+        assert_eq!(tail_tight_w, 76);
+
+        // Narrower than ellipsis yields empty output instead of overflowing.
+        assert_eq!(
+            truncate_head_by_width("abcdef", 4, proportional_width),
+            (std::borrow::Cow::Borrowed(""), 0)
+        );
+        assert_eq!(
+            truncate_tail_by_width("abcdef", 4, proportional_width),
+            (std::borrow::Cow::Borrowed(""), 0)
+        );
     }
 }

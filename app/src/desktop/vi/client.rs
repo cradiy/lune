@@ -1,4 +1,4 @@
-use lune_terminal::CellPosition;
+use lune_terminal::{CellPosition, MouseTracking, ScreenBuffer};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
@@ -49,6 +49,7 @@ impl Pane {
         &mut self,
         event: &KeyEvent,
         copy_pending: &mut bool,
+        scroll_multiplier: u8,
     ) -> Option<String> {
         let vi = self.vi.as_ref().unwrap();
         let command = match shortcuts::vi_binding(event, self.modifiers, vi.buffer) {
@@ -76,9 +77,8 @@ impl Pane {
         let mut copied_notice = None;
         let steps = match command {
             Command::Move(motion) => vi.move_cursor(motion, viewport, columns),
-            Command::Scroll(steps) => {
-                self.scroll_history(steps);
-                self.redraw_vi();
+            Command::Scroll(up) => {
+                self.vi_scroll(up, scroll_multiplier);
                 return None;
             }
             Command::Visual(kind) => {
@@ -206,6 +206,43 @@ impl Pane {
             }
             (selection, None) => *selection = None,
         }
+    }
+
+    pub(in crate::desktop) fn vi_scroll(&mut self, up: bool, scroll_multiplier: u8) {
+        let Some(vi) = self.vi.as_ref() else {
+            return;
+        };
+        let steps = scroll_multiplier.clamp(1, 32);
+        let mouse_tracking =
+            self.session.processor().input_modes().mouse_tracking != MouseTracking::Disabled;
+        let screen = self.session.screen();
+        let is_live = screen.viewport_offset() == 0;
+        let unselected = !vi.has_visual() && self.selection.is_none();
+        let viewport_start = screen.viewport().range().start;
+        let active_buffer = screen.active_buffer();
+        let vi_cell = vi
+            .cursor
+            .row
+            .checked_sub(viewport_start)
+            .map(|row| CellPosition {
+                row,
+                column: vi.cursor.column,
+            });
+
+        if mouse_tracking || active_buffer == ScreenBuffer::Alternate {
+            if is_live
+                && unselected
+                && self.search.is_none()
+                && let Some(cell) = vi_cell
+            {
+                self.send_wheel_at_cell(cell, up, steps);
+            }
+            return;
+        }
+
+        let lines = isize::from(steps) * 3;
+        self.scroll_history(if up { lines } else { -lines });
+        self.redraw_vi();
     }
 
     pub(in crate::desktop) fn redraw_vi(&mut self) {

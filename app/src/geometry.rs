@@ -74,6 +74,19 @@ impl GridGeometry {
         })
     }
 
+    /// Returns the center pixel of `cell` inside the committed grid.
+    pub fn cell_center_pixel(self, cell: CellPosition) -> Option<PixelPosition> {
+        let metrics = self.cell?;
+        if cell.row >= usize::from(self.size.rows) || cell.column >= usize::from(self.size.columns)
+        {
+            return None;
+        }
+        Some(PixelPosition {
+            x: cell.column as u32 * metrics.width.get() + metrics.width.get() / 2,
+            y: cell.row as u32 * metrics.height.get() + metrics.height.get() / 2,
+        })
+    }
+
     /// Returns the pixel bounds of a nonempty column range clipped to the grid.
     #[inline]
     pub fn row_rect(self, row: usize, columns: Range<usize>) -> Option<PixelRect> {
@@ -101,4 +114,34 @@ fn exact_cell_extent(pixels: u16, cells: u16) -> Option<NonZeroU32> {
         return None;
     }
     NonZeroU32::new(u32::from(pixels / cells))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_center_pixel_round_trips_inside_grid_and_rejects_out_of_bounds() {
+        let cell = PixelSize {
+            width: NonZeroU32::new(10).unwrap(),
+            height: NonZeroU32::new(20).unwrap(),
+        };
+        let available = PixelSize {
+            width: NonZeroU32::new(80).unwrap(),
+            height: NonZeroU32::new(40).unwrap(),
+        };
+        let grid = GridGeometry::fit(available, cell).unwrap();
+        let target = CellPosition { row: 1, column: 3 };
+        let center = grid.cell_center_pixel(target).unwrap();
+        assert_eq!(center, PixelPosition { x: 35, y: 30 });
+        assert_eq!(grid.cell_at(center), Some(target));
+        assert!(
+            grid.cell_center_pixel(CellPosition { row: 2, column: 0 })
+                .is_none()
+        );
+        assert!(
+            grid.cell_center_pixel(CellPosition { row: 0, column: 8 })
+                .is_none()
+        );
+    }
 }

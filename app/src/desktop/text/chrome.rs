@@ -379,6 +379,7 @@ impl TextRenderer {
             let title_x = icon_x + term_icon_size + m.item_gap;
             let title_y = rect.origin.y + rect.size.height.get().saturating_sub(cell_h) / 2;
             let right_edge = shifted_close
+                .filter(|_| active || tab_hovered)
                 .map(|r| r.origin.x.saturating_sub(m.control_gap))
                 .unwrap_or_else(|| {
                     rect.origin.x + rect.size.width.get().saturating_sub(m.edge_padding)
@@ -456,9 +457,9 @@ impl TextRenderer {
             let btn_side = btn_rect.size.width.get().min(btn_rect.size.height.get());
             let icon_size = match button.action {
                 TitlebarAction::CommandPalette => (btn_side.saturating_mul(72) / 100).max(12),
-                TitlebarAction::NewTab | TitlebarAction::ToggleSidebar => {
-                    (btn_side.saturating_mul(55) / 100).max(10)
-                }
+                TitlebarAction::NewTab
+                | TitlebarAction::ToggleSidebar
+                | TitlebarAction::ToggleSshBrowser => (btn_side.saturating_mul(55) / 100).max(10),
                 _ => (btn_side.saturating_mul(46) / 100).max(8),
             }
             .min(btn_side);
@@ -477,6 +478,21 @@ impl TextRenderer {
                         icon_size,
                         svg::icons::SIDEBAR,
                         if expanded {
+                            accent
+                        } else if hovered {
+                            fg
+                        } else {
+                            muted
+                        },
+                        0.95,
+                    );
+                }
+                TitlebarAction::ToggleSshBrowser => {
+                    self.svg_mask(
+                        origin,
+                        icon_size,
+                        svg::icons::FOLDER,
+                        if view.ssh_browser_open {
                             accent
                         } else if hovered {
                             fg
@@ -600,7 +616,6 @@ impl TextRenderer {
         let icon_size = m.tab_icon_size;
         let close_icon_size = m.close_icon_size;
         let cell_h = ui_metrics.cell.height.get();
-        let cell_w = ui_metrics.cell.width.get().max(1);
         let indicator_w = (m.sidebar_pad_x / 2).clamp(3, 4);
 
         // Sidebar top section header: "TABS" label, tab count pill, and `+` button.
@@ -808,15 +823,13 @@ impl TextRenderer {
                 });
             let title_avail = right_edge.saturating_sub(title_x);
             if title_avail > 0 {
-                let max_cells = title_avail / cell_w;
-                let tail = titlebar::title_tail(tab.label(), max_cells);
-                self.clamped_chrome_text(
+                self.clamped_chrome_tail_text(
                     PixelPosition {
                         x: title_x,
                         y: title_y,
                     },
                     title_avail,
-                    &tail,
+                    tab.label(),
                     if active || dragged {
                         fg
                     } else if tab_hovered {

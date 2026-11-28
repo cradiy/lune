@@ -72,6 +72,30 @@ pub(super) fn open_hyperlink(uri: String, proxy: EventLoopProxy<Event>) -> io::R
     Ok(())
 }
 
+/// Decodes a remote `file://host/path` OSC 7 URI when `host` is non-local.
+pub(super) fn remote_path(uri: &str) -> Option<(String, String)> {
+    let mut hostname = [0; 256];
+    remote_path_for_host(uri, local_hostname(&mut hostname))
+}
+
+fn remote_path_for_host(uri: &str, local_host: &[u8]) -> Option<(String, String)> {
+    let (scheme, rest) = uri.as_bytes().split_at_checked(b"file://".len())?;
+    if !scheme.eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let (host, encoded) = rest.split_at(rest.iter().position(|&byte| byte == b'/')?);
+    if host.is_empty()
+        || host.eq_ignore_ascii_case(b"localhost")
+        || host.eq_ignore_ascii_case(local_host)
+    {
+        return None;
+    }
+    let host = std::str::from_utf8(host).ok()?.to_owned();
+    let decoded = decode_percent_path(encoded)?;
+    let path = String::from_utf8(decoded).ok()?;
+    Some((host, path))
+}
+
 fn local_hostname(buffer: &mut [u8; 256]) -> &[u8] {
     // SAFETY: The destination buffer is writable for the supplied length.
     let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -152,6 +176,11 @@ fn local_path(uri: &str, hostname: &[u8]) -> Option<PathBuf> {
     {
         return None;
     }
+    let path = decode_percent_path(encoded)?;
+    Some(PathBuf::from(OsString::from_vec(path)))
+}
+
+fn decode_percent_path(encoded: &[u8]) -> Option<Vec<u8>> {
     let mut path = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.iter().copied();
     while let Some(byte) = bytes.next() {
@@ -169,12 +198,12 @@ fn local_path(uri: &str, hostname: &[u8]) -> Option<PathBuf> {
         }
         path.push(byte);
     }
-    Some(PathBuf::from(OsString::from_vec(path)))
+    Some(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{hyperlink_target, local_path};
+    use super::{hyperlink_target, local_path, remote_path_for_host};
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -220,14 +249,22 @@ mod tests {
                 b"/build output/\xe2\x98\xbe#\xff"
             );
         }
-        for uri in [
+        for rejected in [
+            "http://localhost/build",
             "file://remote.example.test/build",
-            "file://user@localhost/build",
-            "file:///bad%00",
-            "file:///bad%2",
-            "file:///bad?query",
+            "file://localhost/build?query",
+            "file://localhost/build#frag",
+            "file://localhost/bad%2",
+            "file://localhost/bad%00",
         ] {
-            assert!(local_path(uri, host).is_none());
+            assert!(local_path(rejected, host).is_none(), "{rejected}");
         }
+
+        assert_eq!(
+            remote_path_for_host("file://remote.example/srv/my%20app", host),
+            Some(("remote.example".to_owned(), "/srv/my app".to_owned()))
+        );
+        assert!(remote_path_for_host("file://localhost/tmp", host).is_none());
+        assert!(remote_path_for_host("file://local.example.test/tmp", host).is_none());
     }
 }

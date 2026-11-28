@@ -22,6 +22,7 @@ pub(super) enum Action {
     CommandPalette,
     ToggleMode,
     ToggleTabSidebar,
+    ToggleSshBrowser,
     ToggleWindowDecorations,
     ToggleBackgroundBlur,
     PreviousPrompt,
@@ -59,6 +60,7 @@ pub(super) enum Action {
 impl Action {
     const fn default_context(self) -> Context {
         match self {
+            Self::Scroll(Scroll::WheelUp | Scroll::WheelDown) => Context::Window,
             Self::Scroll(_)
             | Self::PreviousPrompt
             | Self::NextPrompt
@@ -103,6 +105,8 @@ pub(super) enum Scroll {
     Live,
     PageUp,
     PageDown,
+    WheelUp,
+    WheelDown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +471,7 @@ const WAYLAND_BINDINGS: &[Binding] = &[
     Binding::new(Action::CommandPalette, CTRL_SHIFT, letter("p")),
     Binding::new(Action::ToggleMode, CTRL_SHIFT, letter("m")),
     Binding::new(Action::ToggleTabSidebar, CTRL_ALT, letter("b")),
+    Binding::new(Action::ToggleSshBrowser, CTRL_ALT, letter("e")),
     Binding::new(Action::PreviousPrompt, CTRL_SHIFT, Named(NamedKey::ArrowUp))
         .primary_screen()
         .repeating(),
@@ -563,8 +568,8 @@ const VI_BINDINGS: &[Binding<Command>] = &[
     Binding::vi_control("d", Command::Move(Motion::Page(1))),
     Binding::vi_control("b", Command::Move(Motion::Page(-2))),
     Binding::vi_control("f", Command::Move(Motion::Page(2))),
-    Binding::vi_control("k", Command::Scroll(3)),
-    Binding::vi_control("j", Command::Scroll(-3)),
+    Binding::vi_control("k", Command::Scroll(true)),
+    Binding::vi_control("j", Command::Scroll(false)),
     Binding::vi(Command::TopPrefix, symbol("g")),
     Binding::vi(Command::Visual(VisualKind::Cell), symbol("v")),
     Binding::vi(Command::Visual(VisualKind::Line), symbol("V")),
@@ -713,12 +718,15 @@ fn parse_action(name: &str) -> Result<KeybindAction, &'static str> {
         "scroll_live" | "scroll_to_bottom" => Action::Scroll(Scroll::Live),
         "scroll_page_up" => Action::Scroll(Scroll::PageUp),
         "scroll_page_down" => Action::Scroll(Scroll::PageDown),
+        "scroll_up" | "wheel_up" | "mouse_scroll_up" => Action::Scroll(Scroll::WheelUp),
+        "scroll_down" | "wheel_down" | "mouse_scroll_down" => Action::Scroll(Scroll::WheelDown),
         "toggle_vi" => Action::ToggleVi,
         "search" | "find" => Action::Search,
         "hints" | "quick_select" => Action::Hints,
         "command_palette" | "palette" => Action::CommandPalette,
         "toggle_mode" => Action::ToggleMode,
         "toggle_sidebar" | "toggle_tab_sidebar" => Action::ToggleTabSidebar,
+        "toggle_ssh_browser" | "toggle_ssh_files" => Action::ToggleSshBrowser,
         "toggle_window_decorations" | "toggle_decorations" => Action::ToggleWindowDecorations,
         "toggle_background_blur" | "toggle_blur" => Action::ToggleBackgroundBlur,
         "previous_prompt" => Action::PreviousPrompt,
@@ -865,6 +873,8 @@ mod tests {
             parse_keybind("alt+v=split_right").unwrap(),
             parse_keybind("ctrl+==zoom_in").unwrap(),
             parse_keybind("ctrl++=zoom_in").unwrap(),
+            parse_keybind("alt+k=scroll_up").unwrap(),
+            parse_keybind("alt+j=scroll_down").unwrap(),
         ];
         let map = Keymap::from_overrides(&rules);
         assert!(
@@ -886,6 +896,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(split.action(false), Some(Action::SplitPane(Axis::Columns)));
+        for screen in [ScreenBuffer::Primary, ScreenBuffer::Alternate] {
+            let up = find_binding(
+                &map.bindings,
+                &Key::Character("k".into()),
+                || Key::Character("k".into()),
+                Mods::ALT,
+                screen,
+            )
+            .unwrap();
+            assert_eq!(up.action(true), Some(Action::Scroll(Scroll::WheelUp)));
+            let down = find_binding(
+                &map.bindings,
+                &Key::Character("j".into()),
+                || Key::Character("j".into()),
+                Mods::ALT,
+                screen,
+            )
+            .unwrap();
+            assert_eq!(down.action(true), Some(Action::Scroll(Scroll::WheelDown)));
+        }
+        assert_eq!(
+            find_binding(
+                VI_BINDINGS,
+                &Key::Character("k".into()),
+                || Key::Character("k".into()),
+                Mods::CONTROL,
+                ScreenBuffer::Alternate,
+            )
+            .unwrap()
+            .action(true),
+            Some(Command::Scroll(true))
+        );
+        assert_eq!(
+            find_binding(
+                VI_BINDINGS,
+                &Key::Character("j".into()),
+                || Key::Character("j".into()),
+                Mods::CONTROL,
+                ScreenBuffer::Primary,
+            )
+            .unwrap()
+            .action(true),
+            Some(Command::Scroll(false))
+        );
         assert!(parse_keybind("ctrl+shift+t").is_err());
         assert!(parse_keybind("bogus+t=new_tab").is_err());
         assert!(parse_keybind("ctrl+t=unknown_action").is_err());

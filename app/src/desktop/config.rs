@@ -25,6 +25,9 @@ pub(super) const DEFAULT_UNFOCUSED_SPLIT_OPACITY: f32 = 0.75;
 pub(super) const MAX_WINDOW_PADDING: u32 = 64;
 pub(super) const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 pub(super) const MAX_SCROLLBACK_LINES: usize = 1_000_000;
+pub(super) const DEFAULT_SCROLL_MULTIPLIER: u8 = 1;
+pub(super) const MIN_SCROLL_MULTIPLIER: u8 = 1;
+pub(super) const MAX_SCROLL_MULTIPLIER: u8 = 32;
 pub(super) const DEFAULT_TERM: &str = "xterm-kitty";
 pub(super) const DEFAULT_TERM_PROGRAM: &str = "Lune";
 
@@ -390,6 +393,7 @@ pub(super) struct Config {
     pub(super) unfocused_split_opacity: f32,
     pub(super) window_padding: u32,
     pub(super) scrollback_lines: usize,
+    pub(super) scroll_multiplier: u8,
     pub(super) cursor_style: CursorShape,
     pub(super) cursor_blink: bool,
     pub(super) cursor_animation: bool,
@@ -438,6 +442,7 @@ impl Default for Config {
             unfocused_split_opacity: DEFAULT_UNFOCUSED_SPLIT_OPACITY,
             window_padding: 0,
             scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+            scroll_multiplier: DEFAULT_SCROLL_MULTIPLIER,
             cursor_style: CursorShape::Block,
             cursor_blink: true,
             cursor_animation: true,
@@ -704,6 +709,15 @@ impl Config {
                     .ok()
                     .filter(|&value| value <= MAX_SCROLLBACK_LINES)
                     .ok_or("scrollback-lines must be between 0 and 1000000")?;
+            }
+            "scroll-multiplier" => {
+                self.scroll_multiplier = value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&value| {
+                        (MIN_SCROLL_MULTIPLIER..=MAX_SCROLL_MULTIPLIER).contains(&value)
+                    })
+                    .ok_or("scroll-multiplier must be an integer between 1 and 32")?;
             }
             "cursor-style" => {
                 self.cursor_style = parse_cursor_style(value)?;
@@ -1236,6 +1250,31 @@ env = -\n",
                 parsed.errors
             );
             assert_eq!(parsed.config.term_program, None, "{unset_line}");
+        }
+    }
+
+    #[test]
+    fn parses_scroll_multiplier_within_valid_bounds() {
+        assert_eq!(Config::default().scroll_multiplier, 1);
+
+        for valid in [1u8, 3, 32] {
+            let parsed = Config::parse(
+                "lune.conf",
+                &format!("scroll-multiplier = {valid}\n"),
+                Path::new(""),
+            );
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            assert_eq!(parsed.config.scroll_multiplier, valid);
+        }
+
+        for invalid in [0u16, 33] {
+            let parsed = Config::parse(
+                "lune.conf",
+                &format!("scroll-multiplier = {invalid}\n"),
+                Path::new(""),
+            );
+            assert_eq!(parsed.errors.len(), 1);
+            assert_eq!(parsed.config.scroll_multiplier, 1);
         }
     }
 }

@@ -63,16 +63,30 @@ impl Layout {
         let visible = (columns / (MIN_TAB_CELLS + GAP_CELLS))
             .max(1)
             .min(tabs as u32);
-        let max_title = (columns / visible)
-            .saturating_sub(MIN_TAB_CELLS - 1 + GAP_CELLS)
-            .max(1);
         self.first = self
             .first
             .min(active)
             .max((active + 1).saturating_sub(visible as usize))
             .min(tabs - visible as usize);
+        let visible_count = visible as usize;
+        let overhead_per_tab = 2 * (FADE_CELLS + PADDING_CELLS);
+        let total_overhead = overhead_per_tab
+            .saturating_mul(visible)
+            .saturating_add(GAP_CELLS.saturating_mul(visible.saturating_sub(1)));
+        let title_budget = columns.saturating_sub(total_overhead).max(visible);
+        let needed: Vec<u32> = (self.first..self.first + visible_count)
+            .map(|index| {
+                title(index)
+                    .graphemes(true)
+                    .map(|g| WidthPolicy::Narrow.columns(g) as u32)
+                    .sum::<u32>()
+                    .max(1)
+            })
+            .collect();
+        let limits = allocate_title_columns(&needed, title_budget);
         let mut column = 0;
-        for index in self.first..self.first + visible as usize {
+        for (slot_idx, index) in (self.first..self.first + visible_count).enumerate() {
+            let max_title = limits[slot_idx].max(1);
             let mut title_cells = 0;
             let mut title_end = 0;
             for (offset, grapheme) in title(index).grapheme_indices(true) {
@@ -90,7 +104,7 @@ impl Layout {
                 title_cells,
                 title_end,
             });
-            column += title_cells + 2 * (FADE_CELLS + PADDING_CELLS) + GAP_CELLS;
+            column += title_cells + overhead_per_tab + GAP_CELLS;
         }
     }
 
@@ -154,4 +168,77 @@ pub(super) struct View<'a> {
     pub(super) tabs: &'a [Tab],
     pub(super) active: usize,
     pub(super) palette: &'a Palette,
+}
+
+/// Water-fills `budget` columns across visible tabs so short titles share
+/// unused width with longer titles instead of truncating while space remains.
+fn allocate_title_columns(needed: &[u32], budget: u32) -> Vec<u32> {
+    let mut granted = vec![0u32; needed.len()];
+    if needed.is_empty() {
+        return granted;
+    }
+    let mut remaining_budget = budget;
+    let mut remaining: Vec<usize> = (0..needed.len()).collect();
+    while !remaining.is_empty() {
+        let count = remaining.len() as u32;
+        let share = (remaining_budget / count).max(1);
+        let mut settled = false;
+        let mut next = Vec::with_capacity(remaining.len());
+        for idx in remaining {
+            let want = needed[idx].max(1);
+            if want <= share {
+                granted[idx] = want;
+                remaining_budget = remaining_budget.saturating_sub(want);
+                settled = true;
+            } else {
+                next.push(idx);
+            }
+        }
+        if !settled {
+            let count = next.len() as u32;
+            let base = (remaining_budget / count).max(1);
+            let mut extra = remaining_budget.saturating_sub(base.saturating_mul(count));
+            for idx in next {
+                let bonus = u32::from(extra > 0);
+                extra = extra.saturating_sub(bonus);
+                granted[idx] = base.saturating_add(bonus);
+            }
+            break;
+        }
+        remaining = next;
+    }
+    granted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use lune_terminal::PixelSize;
+    use winit::dpi::PhysicalSize;
+
+    use super::{Layout, allocate_title_columns};
+
+    #[test]
+    fn allocates_unused_columns_from_short_tabs_to_long_titles() {
+        assert_eq!(allocate_title_columns(&[3, 40, 3], 60), vec![3, 40, 3]);
+        assert_eq!(allocate_title_columns(&[4, 40, 40], 60), vec![4, 28, 28]);
+
+        let mut layout = Layout::default();
+        let cell = PixelSize {
+            width: NonZeroU32::new(10).unwrap(),
+            height: NonZeroU32::new(20).unwrap(),
+        };
+        let titles = [
+            "zsh",
+            "long-workspace-title-that-fits-with-neighbors",
+            "vim",
+        ];
+        layout.reflow(PhysicalSize::new(1000, 400), cell, 1, titles.len(), |i| {
+            titles[i]
+        });
+        let slots: Vec<_> = layout.tabs().collect();
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[1].3, titles[1].len());
+    }
 }

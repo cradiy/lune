@@ -32,7 +32,7 @@ use super::selection::Selection;
 use super::split::Divider;
 use super::text::TextRenderer;
 use super::url::HoveredLink;
-use super::{PaneId, Result, tab_bar, titlebar, vi};
+use super::{PaneId, Result, ssh, tab_bar, titlebar, vi};
 
 const RETRY_DELAY: Duration = Duration::from_millis(16);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -98,6 +98,7 @@ pub(super) struct WindowChrome<'a> {
     pub(super) context_menu: Option<&'a ContextMenu>,
     pub(super) scale: f64,
     pub(super) titlebar: Option<titlebar::View<'a>>,
+    pub(super) ssh_browser: Option<ssh::BrowserView<'a>>,
     pub(super) tab_bar: tab_bar::View<'a>,
 }
 
@@ -124,6 +125,7 @@ pub(super) struct Painter {
     chrome_range: Range<u32>,
     titlebar_range: Range<u32>,
     sidebar_range: Range<u32>,
+    ssh_browser_range: Range<u32>,
     tab_bar_range: Range<u32>,
     modal_range: Range<u32>,
     cursor_pane: Option<PaneId>,
@@ -227,6 +229,7 @@ impl Painter {
             chrome_range: 0..0,
             titlebar_range: 0..0,
             sidebar_range: 0..0,
+            ssh_browser_range: 0..0,
             tab_bar_range: 0..0,
             modal_range: 0..0,
             cursor_pane: None,
@@ -737,6 +740,12 @@ impl Painter {
                 }
                 _ => 0..0,
             };
+            self.ssh_browser_range = match &chrome.ssh_browser {
+                Some(view) if view.browser.layout.rect.is_some() => {
+                    self.text.prepare_ssh_browser(view)
+                }
+                _ => 0..0,
+            };
             self.tab_bar_range =
                 self.text
                     .prepare_tab_bar(&chrome.tab_bar, progress_phase, background_opacity);
@@ -943,6 +952,19 @@ impl Painter {
                 pass.set_scissor_rect(0, top_bar_height, sidebar_width, sidebar_height);
                 self.text
                     .draw_range(&mut pass, self.sidebar_range.clone(), false);
+            }
+            if let Some(view) = &chrome.ssh_browser
+                && let Some(rect) = view.browser.layout.rect
+                && !self.ssh_browser_range.is_empty()
+            {
+                let dx = rect.origin.x;
+                let dy = rect.origin.y;
+                let dw = rect.size.width.get();
+                let dh = rect.size.height.get();
+                pass.set_viewport(dx as f32, dy as f32, dw as f32, dh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(dx, dy, dw, dh);
+                self.text
+                    .draw_range(&mut pass, self.ssh_browser_range.clone(), false);
             }
             if !self.chrome_range.is_empty() && content_height != 0 {
                 pass.set_viewport(

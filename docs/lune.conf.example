@@ -68,6 +68,8 @@ cursor-animation = true
 # Terminal session and safety
 # scrollback-lines (0..=1000000)
 scrollback-lines = 10000
+# scroll-multiplier (1..=32)
+scroll-multiplier = 1
 # shell = /bin/zsh -l
 shell-integration = true
 # Terminal identification and extra PTY environment variables
@@ -95,7 +97,7 @@ notifications = unfocused
 # Supported actions:
 #   copy, paste, open_directory, toggle_fullscreen,
 #   zoom_in, zoom_out, zoom_reset,
-#   scroll_oldest, scroll_live, scroll_page_up, scroll_page_down,
+#   scroll_oldest, scroll_live, scroll_page_up, scroll_page_down, scroll_up, scroll_down,
 #   toggle_vi, search, hints, command_palette,
 #   toggle_mode, toggle_sidebar, toggle_window_decorations, toggle_background_blur,
 #   previous_prompt, next_prompt, previous_failed_prompt,

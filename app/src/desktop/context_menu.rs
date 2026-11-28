@@ -31,6 +31,27 @@ pub(super) enum MenuAction {
     CloseOtherTabs(usize),
     CloseTabsToRight(usize),
     SetTabPosition(TabPosition),
+    SshOpenDir(String),
+    SshNewTab,
+    SshConnect,
+    SshUpload,
+    SshNewFolder,
+    SshRename {
+        path: String,
+        name: String,
+    },
+    SshDownload {
+        path: String,
+        is_dir: bool,
+    },
+    SshDelete {
+        path: String,
+        is_dir: bool,
+    },
+    SshCdHere(String),
+    SshCopyPath(String),
+    SshInsertPath(String),
+    SshRefresh,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

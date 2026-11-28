@@ -34,6 +34,7 @@ use super::scrollbar::{ScrollbarMetrics, ScrollbarPolicy, ScrollbarView};
 use super::search;
 use super::shell_integration;
 use super::split::{PaneRect, SplitLayout, SplitTree};
+use super::ssh;
 use super::url::{self, DetectedUrl, HoveredLink};
 use super::{Event, PASTE_TIMEOUT, PaneId, Result, selection, vi};
 
@@ -67,6 +68,7 @@ pub(super) struct Tab {
     pub(super) custom_title: Option<String>,
     pub(super) broadcast_input: bool,
     pub(super) layout: SplitLayout,
+    pub(super) ssh_browser: ssh::SshBrowser,
 }
 
 impl Tab {
@@ -85,6 +87,7 @@ impl Tab {
             custom_title: None,
             broadcast_input: false,
             layout,
+            ssh_browser: ssh::SshBrowser::default(),
         }
     }
 
@@ -268,6 +271,10 @@ impl Pane {
         }
         if let Some(socket) = config.ipc_socket {
             command.env("LUNE_IPC_SOCKET", socket);
+        }
+        command.env("LUNE_PANE_ID", id.to_string());
+        if let Ok(sock_dir) = super::ssh::ensure_socket_dir() {
+            command.env("LUNE_SSH_SOCK_DIR", sock_dir);
         }
         for entry in config.env {
             match entry {
@@ -1468,9 +1475,14 @@ impl Pane {
         }
     }
 
-    pub(super) fn key(&mut self, event: &KeyEvent, copy_pending: &mut bool) -> Option<String> {
+    pub(super) fn key(
+        &mut self,
+        event: &KeyEvent,
+        copy_pending: &mut bool,
+        scroll_multiplier: u8,
+    ) -> Option<String> {
         if self.vi.is_some() {
-            self.vi_key(event, copy_pending)
+            self.vi_key(event, copy_pending, scroll_multiplier)
         } else {
             let kitty = !self
                 .session
@@ -2075,10 +2087,11 @@ impl Pane {
         }
     }
 
-    pub(super) fn scroll(&mut self, delta: MouseScrollDelta) {
+    pub(super) fn scroll(&mut self, delta: MouseScrollDelta, scroll_multiplier: u8) {
+        let mult = f64::from(scroll_multiplier.clamp(1, 32));
         let horizontal = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
-                self.wheel += f64::from(y);
+                self.wheel += f64::from(y) * mult;
                 x
             }
             MouseScrollDelta::PixelDelta(position) => {
@@ -2110,6 +2123,80 @@ impl Pane {
                     MouseEvent::WheelRight
                 });
             }
+        }
+    }
+
+    /// Triggers mouse-wheel-equivalent scrolling from a keyboard shortcut.
+    pub(super) fn scroll_wheel(&mut self, up: bool, scroll_multiplier: u8) {
+        if self.vi.is_some() {
+            self.vi_scroll(up, scroll_multiplier);
+            return;
+        }
+        let mult = scroll_multiplier.clamp(1, 32);
+        if self.session.screen().active_buffer() == ScreenBuffer::Primary && !self.mouse_reporting()
+        {
+            let lines = isize::from(mult) * 3;
+            self.scroll_history(if up { lines } else { -lines });
+            return;
+        }
+        let event = if up {
+            MouseEvent::WheelUp
+        } else {
+            MouseEvent::WheelDown
+        };
+        if let Some(pixel) = self.pointer_pixel(false) {
+            for _ in 0..mult {
+                self.push_input(Input::Mouse(
+                    event,
+                    pixel,
+                    lune_terminal::Modifiers::default(),
+                ));
+            }
+            return;
+        }
+        let raw_cursor = self.session.screen().cursor();
+        let cursor_cell = CellPosition {
+            row: raw_cursor.row,
+            column: raw_cursor.column,
+        };
+        let size = self.session.geometry().pty_size();
+        let fallback_cell = CellPosition {
+            row: usize::from(size.rows / 2),
+            column: usize::from(size.columns / 2),
+        };
+        let cell = if self
+            .session
+            .geometry()
+            .cell_center_pixel(cursor_cell)
+            .is_some()
+        {
+            cursor_cell
+        } else {
+            fallback_cell
+        };
+        self.send_wheel_at_cell(cell, up, mult);
+    }
+
+    pub(in crate::desktop) fn send_wheel_at_cell(
+        &mut self,
+        cell: CellPosition,
+        up: bool,
+        steps: u8,
+    ) {
+        let Some(pixel) = self.session.geometry().cell_center_pixel(cell) else {
+            return;
+        };
+        let event = if up {
+            MouseEvent::WheelUp
+        } else {
+            MouseEvent::WheelDown
+        };
+        for _ in 0..steps.clamp(1, 32) {
+            self.push_input(Input::Mouse(
+                event,
+                pixel,
+                lune_terminal::Modifiers::default(),
+            ));
         }
     }
 

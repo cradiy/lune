@@ -34,6 +34,7 @@ mod blocks;
 mod box_drawing;
 pub mod cli;
 mod client_modals;
+mod client_ssh;
 mod client_workspace;
 mod clipboard;
 mod config;
@@ -58,6 +59,7 @@ mod selection;
 mod shell_integration;
 mod shortcuts;
 mod split;
+mod ssh;
 mod svg;
 mod tab;
 mod tab_bar;
@@ -134,6 +136,10 @@ enum Event {
     Osc52ReadReady(PaneId, ClipboardQuery, std::result::Result<String, String>),
     DirectoryOpened(io::Result<()>),
     HyperlinkOpened(io::Result<()>),
+    SshBrowserReady(ssh::SshBrowserUpdate),
+    SshTransferUpdate(ssh::TransferUpdate),
+    SshOpReady(ssh::SshOpResult),
+    SshUploadPicked(ssh::SshUploadPicked),
     SystemTheme(Theme),
     ButtonLayout(Option<WindowButtons>),
     ConfigReload(bool),
@@ -497,6 +503,22 @@ impl ApplicationHandler<Event> for App {
                 }
                 Ok(())
             }
+            Event::SshBrowserReady(update) => {
+                client.handle_ssh_browser_update(update);
+                Ok(())
+            }
+            Event::SshTransferUpdate(update) => {
+                client.handle_ssh_transfer_update(update);
+                Ok(())
+            }
+            Event::SshOpReady(update) => {
+                client.handle_ssh_op_result(update);
+                Ok(())
+            }
+            Event::SshUploadPicked(picked) => {
+                client.handle_ssh_upload_picked(picked);
+                Ok(())
+            }
             Event::SystemTheme(theme) => {
                 client.apply_system_theme(theme);
                 Ok(())
@@ -552,6 +574,12 @@ struct Client {
     sidebar_width_cells: Option<f64>,
     sidebar_resize_drag: Option<SidebarResizeDrag>,
     sidebar_divider_last_click: Option<Instant>,
+    ssh_browser_resize_drag: Option<ssh::DrawerResizeDrag>,
+    ssh_divider_last_click: Option<Instant>,
+    sftp_worker: Option<ssh::SftpWorker>,
+    transfer_worker: Option<ssh::TransferWorker>,
+    ssh_picker_open: bool,
+    ssh_poll_next: Instant,
     content_area: PixelRect,
     copy_pending: bool,
     queued_copy: Option<String>,
@@ -569,6 +597,7 @@ struct Client {
     modifiers: ModifiersState,
     focused: bool,
     ime_enabled: bool,
+    overlay_ime_area: ime::ImeAreaCache,
     pointer: Option<PhysicalPosition<f64>>,
     dragging_divider: Option<Divider>,
     cursor_icon: CursorIcon,
@@ -580,6 +609,7 @@ struct Client {
     unfocused_split_opacity: f32,
     window_padding: u32,
     history_limits: HistoryLimits,
+    scroll_multiplier: u8,
     cursor_style: CursorShape,
     cursor_blink: bool,
     shell: Option<Vec<OsString>>,
@@ -691,6 +721,7 @@ impl Client {
         let content_area = content_rect(
             window.inner_size(),
             left_bar_width,
+            0,
             top_bar_height,
             0,
             padding,
@@ -799,6 +830,12 @@ impl Client {
             sidebar_width_cells: None,
             sidebar_resize_drag: None,
             sidebar_divider_last_click: None,
+            ssh_browser_resize_drag: None,
+            ssh_divider_last_click: None,
+            sftp_worker: None,
+            transfer_worker: None,
+            ssh_picker_open: false,
+            ssh_poll_next: Instant::now(),
             content_area,
             copy_pending: false,
             queued_copy: None,
@@ -828,6 +865,7 @@ impl Client {
             modifiers: ModifiersState::empty(),
             focused: false,
             ime_enabled: false,
+            overlay_ime_area: ime::ImeAreaCache::default(),
             pointer: None,
             dragging_divider: None,
             cursor_icon: CursorIcon::Default,
@@ -839,6 +877,7 @@ impl Client {
             unfocused_split_opacity: config.unfocused_split_opacity,
             window_padding: config.window_padding,
             history_limits,
+            scroll_multiplier: config.scroll_multiplier,
             cursor_style: config.cursor_style,
             cursor_blink: config.cursor_blink,
             shell: config.shell.clone(),
@@ -988,6 +1027,16 @@ impl Client {
                 if self.confirm.is_some() {
                     return Ok(());
                 }
+                if self.ssh_browser().open
+                    && self.ssh_browser().session.is_some()
+                    && self.ssh_browser().status == ssh::BrowserStatus::Ready
+                    && self
+                        .pointer
+                        .is_some_and(|point| self.ssh_browser().layout.contains(point))
+                {
+                    self.enqueue_ssh_upload(path);
+                    return Ok(());
+                }
                 if let Some(point) = self.pointer
                     && let Some(target_id) = self.tabs[self.active].layout.pane_at(point)
                     && target_id != self.tabs[self.active].focused
@@ -1013,17 +1062,26 @@ impl Client {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
+                let allow_prompt_ime =
+                    self.ssh_browser().open && self.ssh_browser().prompt.is_some();
                 let pane = self.tabs[self.active].focused_pane_mut();
                 pane.focus(focused);
                 pane.invalidate_ime_area();
-                self.window
-                    .set_ime_allowed(focused && self.confirm.is_none() && pane.allows_ime());
+                self.window.set_ime_allowed(
+                    focused
+                        && self.confirm.is_none()
+                        && (self.command_palette.is_some()
+                            || allow_prompt_ime
+                            || pane.allows_ime()),
+                );
                 if focused {
-                    pane.update_ime_area();
+                    self.overlay_ime_area.invalidate();
+                    self.sync_active_ime_area();
                 } else {
                     self.dragging_divider = None;
                     self.titlebar_pressed = None;
                     self.sidebar_resize_drag = None;
+                    self.ssh_browser_resize_drag = None;
                     self.context_menu = None;
                     if self.tab_drag.take().is_some() {
                         self.sync_tab_animator();
@@ -1070,6 +1128,12 @@ impl Client {
                     }
                     return Ok(());
                 }
+                if self.ssh_browser().open && self.ssh_browser().prompt.is_some() {
+                    if event.state.is_pressed() {
+                        self.handle_ssh_prompt_key(&event);
+                    }
+                    return Ok(());
+                }
                 if event.state.is_pressed() {
                     self.key(event_loop, &event);
                 } else if self.tabs[self.active].broadcast_input
@@ -1089,7 +1153,8 @@ impl Client {
                 let pane = self.tabs[self.active].focused_pane_mut();
                 pane.ime_enabled = true;
                 pane.invalidate_ime_area();
-                pane.update_ime_area();
+                self.overlay_ime_area.invalidate();
+                self.sync_active_ime_area();
             }
             WindowEvent::Ime(Ime::Disabled) => {
                 self.ime_enabled = false;
@@ -1107,6 +1172,7 @@ impl Client {
                         Ime::Preedit(text, _) => {
                             if cmd_palette.preedit != text {
                                 cmd_palette.preedit = text;
+                                self.sync_active_ime_area();
                                 self.painter.invalidate_overlay();
                                 self.window.request_redraw();
                             }
@@ -1116,11 +1182,14 @@ impl Client {
                             if cmd_palette.push_text(&text) {
                                 self.sync_palette_theme_preview();
                             }
+                            self.sync_active_ime_area();
                             self.painter.invalidate_overlay();
                             self.window.request_redraw();
                         }
                         _ => {}
                     }
+                } else if self.ssh_browser().open && self.ssh_browser().prompt.is_some() {
+                    self.handle_ssh_prompt_ime(ime);
                 } else if self.tabs[self.active].broadcast_input
                     && self.tabs[self.active].panes.len() > 1
                     && let Ime::Commit(text) = ime
@@ -1208,6 +1277,11 @@ impl Client {
                     self.update_cursor_icon();
                     return Ok(());
                 }
+                if self.ssh_browser_resize_drag.is_some() {
+                    self.ssh_browser_drag_resize(position);
+                    self.update_cursor_icon();
+                    return Ok(());
+                }
                 if let Some(mut drag) = self.tab_drag {
                     let dist = ((position.x - drag.start_pos.x).powi(2)
                         + (position.y - drag.start_pos.y).powi(2))
@@ -1265,9 +1339,16 @@ impl Client {
                     self.painter.invalidate_overlay();
                     self.window.request_redraw();
                 }
+                let hovered_ssh = self.ssh_browser().layout.hit(position);
+                if self.ssh_browser().hovered != hovered_ssh {
+                    self.ssh_browser_mut().hovered = hovered_ssh;
+                    self.painter.invalidate_overlay();
+                    self.window.request_redraw();
+                }
                 let scrollbar = self.scrollbar;
                 let blocks_enabled = self.command_blocks_enabled();
                 let ui_cell = self.painter.chrome_metrics().cell;
+                let in_ssh_browser = self.ssh_browser().layout.contains(position);
                 let tab = &mut self.tabs[self.active];
                 let captured = tab
                     .panes
@@ -1285,9 +1366,10 @@ impl Client {
                     }
                 } else {
                     let hovered_id = (!self.bar.contains(position)
-                        && !self.titlebar.contains_any(position))
-                    .then(|| tab.layout.pane_at(position))
-                    .flatten();
+                        && !self.titlebar.contains_any(position)
+                        && !in_ssh_browser)
+                        .then(|| tab.layout.pane_at(position))
+                        .flatten();
                     for pane in &mut tab.panes {
                         if Some(pane.id) == hovered_id {
                             pane.modifiers = self.modifiers;
@@ -1318,6 +1400,10 @@ impl Client {
                     self.window.request_redraw();
                 }
                 if self.titlebar_hovered.take().is_some() {
+                    self.painter.invalidate_overlay();
+                    self.window.request_redraw();
+                }
+                if self.ssh_browser_mut().hovered.take().is_some() {
                     self.painter.invalidate_overlay();
                     self.window.request_redraw();
                 }
@@ -1426,6 +1512,13 @@ impl Client {
                 }
                 if !state.is_pressed()
                     && button == winit::event::MouseButton::Left
+                    && self.ssh_browser_resize_drag.take().is_some()
+                {
+                    self.update_cursor_icon();
+                    return Ok(());
+                }
+                if !state.is_pressed()
+                    && button == winit::event::MouseButton::Left
                     && let Some(drag) = self.tab_drag.take()
                 {
                     if drag.moved {
@@ -1470,6 +1563,65 @@ impl Client {
                             start_x: point.x,
                             start_width_px: f64::from(self.titlebar.sidebar_width),
                         });
+                    }
+                    self.update_cursor_icon();
+                    return Ok(());
+                }
+                if state.is_pressed()
+                    && button == winit::event::MouseButton::Left
+                    && let Some(point) = self.pointer
+                    && self
+                        .ssh_browser()
+                        .layout
+                        .hit_divider(point, self.window.scale_factor())
+                {
+                    let now = Instant::now();
+                    let double_click = self
+                        .ssh_divider_last_click
+                        .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(350));
+                    if double_click {
+                        self.ssh_divider_last_click = None;
+                        self.ssh_browser_mut().width_cells = None;
+                        self.resize_pending = true;
+                        self.apply_resize();
+                    } else {
+                        self.ssh_divider_last_click = Some(now);
+                        self.ssh_browser_resize_drag = Some(ssh::DrawerResizeDrag {
+                            start_x: point.x,
+                            start_width_px: f64::from(self.ssh_browser().layout.width()),
+                        });
+                    }
+                    self.update_cursor_icon();
+                    return Ok(());
+                }
+                if state.is_pressed()
+                    && let Some(point) = self.pointer
+                    && self.ssh_browser().layout.contains(point)
+                {
+                    let hit = self.ssh_browser().layout.hit(point);
+                    match button {
+                        winit::event::MouseButton::Left => {
+                            if hit == Some(ssh::BrowserAction::PromptInput) {
+                                self.click_ssh_prompt(point);
+                            } else if let Some(action) = hit {
+                                self.handle_ssh_browser_action(action);
+                            } else {
+                                self.close_ssh_prompt();
+                                self.ssh_browser_mut().focused = true;
+                                self.painter.invalidate_overlay();
+                                self.window.request_redraw();
+                            }
+                        }
+                        winit::event::MouseButton::Right => {
+                            self.close_ssh_prompt();
+                            self.ssh_browser_mut().focused = true;
+                            let row = match hit {
+                                Some(ssh::BrowserAction::Row(idx)) => Some(idx),
+                                _ => None,
+                            };
+                            self.open_ssh_context_menu(point, row);
+                        }
+                        _ => {}
                     }
                     self.update_cursor_icon();
                     return Ok(());
@@ -1596,6 +1748,14 @@ impl Client {
                     self.dragging_divider = Some(divider);
                     self.update_cursor_icon();
                 } else if state.is_pressed() {
+                    if self.ssh_browser().prompt.is_some() {
+                        self.close_ssh_prompt();
+                    }
+                    if self.ssh_browser().focused {
+                        self.ssh_browser_mut().focused = false;
+                        self.painter.invalidate_overlay();
+                        self.window.request_redraw();
+                    }
                     if button == winit::event::MouseButton::Right
                         && let Some(point) = self.pointer
                         && let Some(target_id) = self.tabs[self.active].layout.pane_at(point)
@@ -1721,6 +1881,28 @@ impl Client {
                 }
                 if self
                     .pointer
+                    .is_some_and(|point| self.ssh_browser().layout.contains(point))
+                {
+                    let y = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                        winit::event::MouseScrollDelta::PixelDelta(position) => position.y / 20.0,
+                    };
+                    let step = if y > 0.0 {
+                        -2
+                    } else if y < 0.0 {
+                        2
+                    } else {
+                        0
+                    };
+                    if step != 0 && self.ssh_browser_mut().scroll_by(step) {
+                        self.reflow_ssh_browser();
+                        self.painter.invalidate_overlay();
+                        self.window.request_redraw();
+                    }
+                    return Ok(());
+                }
+                if self
+                    .pointer
                     .is_some_and(|point| self.titlebar.contains_sidebar(point))
                 {
                     let (x, y) = match delta {
@@ -1784,8 +1966,9 @@ impl Client {
                     let blocks_enabled = self.command_blocks_enabled();
                     let ui_cell = self.painter.chrome_metrics().cell;
                     let scrollbar = self.scrollbar;
+                    let scroll_multiplier = self.scroll_multiplier;
                     if let Some(pane) = self.tabs[self.active].pane_mut(target_id) {
-                        pane.scroll(delta);
+                        pane.scroll(delta, scroll_multiplier);
                         pane.update_hovered_block(blocks_enabled, ui_cell, scrollbar);
                     }
                     self.update_cursor_icon();
@@ -1815,7 +1998,7 @@ impl Client {
             } else {
                 CursorIcon::Default
             }
-        } else if self.sidebar_resize_drag.is_some() {
+        } else if self.sidebar_resize_drag.is_some() || self.ssh_browser_resize_drag.is_some() {
             CursorIcon::ColResize
         } else if let Some(divider) = self.dragging_divider {
             divider_cursor(divider.axis)
@@ -1823,13 +2006,25 @@ impl Client {
             if self
                 .titlebar
                 .hit_sidebar_divider(point, self.window.scale_factor())
+                || self
+                    .ssh_browser()
+                    .layout
+                    .hit_divider(point, self.window.scale_factor())
             {
                 CursorIcon::ColResize
-            } else if self.titlebar.hit(point).is_some() {
+            } else if self.ssh_browser().layout.hit(point) == Some(ssh::BrowserAction::PromptInput)
+            {
+                CursorIcon::Text
+            } else if self.titlebar.hit(point).is_some()
+                || self.ssh_browser().layout.hit(point).is_some()
+            {
                 CursorIcon::Pointer
             } else if let Some(dir) = self.borderless_resize_direction(point) {
                 resize_cursor(dir)
-            } else if self.bar.contains(point) || self.titlebar.contains_any(point) {
+            } else if self.bar.contains(point)
+                || self.titlebar.contains_any(point)
+                || self.ssh_browser().layout.contains(point)
+            {
                 CursorIcon::Default
             } else {
                 let tab = &self.tabs[self.active];
@@ -1924,12 +2119,14 @@ impl Client {
                     || (self.tabs[self.active].panes.len() <= 1
                         && matches!(action, Action::FocusPane(_) | Action::ResizePane(_)));
                 if pass_through {
-                    self.dispatch_pane_key(event);
+                    if !self.handle_ssh_browser_key(event) {
+                        self.dispatch_pane_key(event);
+                    }
                 } else {
                     self.run_shortcut(event_loop, action);
                 }
             }
-        } else {
+        } else if !self.handle_ssh_browser_key(event) {
             self.dispatch_pane_key(event);
         }
     }
@@ -1944,17 +2141,21 @@ impl Client {
             for pane in &mut self.tabs[self.active].panes {
                 let target = pane.id == focused_id
                     || (pane.vi.is_none() && pane.search.is_none() && pane.hints.is_none());
-                if target && let Some(text) = pane.key(event, &mut self.copy_pending) {
+                if target
+                    && let Some(text) =
+                        pane.key(event, &mut self.copy_pending, self.scroll_multiplier)
+                {
                     notice = Some(text);
                 }
             }
             if let Some(text) = notice {
                 self.show_notice(NoticeKind::Success, text);
             }
-        } else if let Some(text) = self.tabs[self.active]
-            .focused_pane_mut()
-            .key(event, &mut self.copy_pending)
-        {
+        } else if let Some(text) = self.tabs[self.active].focused_pane_mut().key(
+            event,
+            &mut self.copy_pending,
+            self.scroll_multiplier,
+        ) {
             self.show_notice(NoticeKind::Success, text);
         }
     }
@@ -1985,6 +2186,7 @@ impl Client {
             Action::CommandPalette => self.open_palette(),
             Action::ToggleMode => self.set_mode(self.mode.toggle()),
             Action::ToggleTabSidebar => self.toggle_tab_sidebar(),
+            Action::ToggleSshBrowser => self.toggle_ssh_browser(),
             Action::ToggleWindowDecorations => self.toggle_window_decorations(),
             Action::ToggleBackgroundBlur => self.toggle_background_blur(),
             Action::PreviousPrompt => self.tabs[self.active].focused_pane_mut().jump_prompt(false),
@@ -2114,15 +2316,23 @@ impl Client {
                 );
             }
             Action::Scroll(scroll) => {
+                let scroll_multiplier = self.scroll_multiplier;
                 let pane = self.tabs[self.active].focused_pane_mut();
-                let page = (pane.session.geometry().pty_size().rows as isize - 1).max(1);
-                let steps = match scroll {
-                    Scroll::Oldest => isize::MAX,
-                    Scroll::Live => isize::MIN,
-                    Scroll::PageUp => page,
-                    Scroll::PageDown => -page,
-                };
-                pane.scroll_history(steps);
+                match scroll {
+                    Scroll::WheelUp => pane.scroll_wheel(true, scroll_multiplier),
+                    Scroll::WheelDown => pane.scroll_wheel(false, scroll_multiplier),
+                    _ => {
+                        let page = (pane.session.geometry().pty_size().rows as isize - 1).max(1);
+                        let steps = match scroll {
+                            Scroll::Oldest => isize::MAX,
+                            Scroll::Live => isize::MIN,
+                            Scroll::PageUp => page,
+                            Scroll::PageDown => -page,
+                            Scroll::WheelUp | Scroll::WheelDown => unreachable!(),
+                        };
+                        pane.scroll_history(steps);
+                    }
+                }
             }
             Action::NewTab => {
                 if let Err(error) = self.new_tab() {
@@ -2241,6 +2451,9 @@ impl Client {
                     }
                 }
             }
+        }
+        if old.scroll_multiplier != new.scroll_multiplier {
+            self.scroll_multiplier = new.scroll_multiplier;
         }
         if old.cursor_style != new.cursor_style || old.cursor_blink != new.cursor_blink {
             self.cursor_style = new.cursor_style;
@@ -2377,6 +2590,7 @@ impl Client {
             let title_changed = std::mem::take(&mut pane.title_changed);
             let progress_changed = std::mem::take(&mut pane.progress_changed);
             let is_tab_focused_pane = self.tabs[tab_index].focused == pane_id;
+            let has_tab_chrome = self.bar.height != 0 || self.titlebar.height != 0;
             if title_changed && is_tab_focused_pane {
                 if tab_index == self.active {
                     self.update_window_title();
@@ -2385,8 +2599,8 @@ impl Client {
                     self.reflow_tab_bar();
                 }
             }
-            if (title_changed && is_tab_focused_pane && self.bar.height != 0)
-                || (progress_changed && (tab_index == self.active || self.bar.height != 0))
+            if (title_changed && is_tab_focused_pane && has_tab_chrome)
+                || (progress_changed && (tab_index == self.active || has_tab_chrome))
             {
                 self.painter.invalidate_overlay();
                 self.window.request_redraw();
@@ -2469,8 +2683,8 @@ impl Client {
             }
             tab_idx += 1;
         }
+        self.sync_active_ime_area();
         let focused_pane = self.tabs[self.active].focused_pane_mut();
-        focused_pane.update_ime_area();
         let focused_id = focused_pane.id;
         let blink = std::mem::take(&mut focused_pane.restart_blink)
             && self.painter.restart_blink(focused_id, now);
@@ -2493,11 +2707,13 @@ impl Client {
             .tab_animator
             .moving()
             .then(|| now + Duration::from_millis(8));
+        let ssh_deadline = self.poll_ssh_browser(now);
         deadline = deadline
             .into_iter()
             .chain(self.painter.deadline())
             .chain(self.notice.as_ref().map(|notice| notice.expires))
             .chain(tab_deadline)
+            .chain(ssh_deadline)
             .min();
         self.sync_app_menu();
         let flow = if immediate {
@@ -2546,9 +2762,17 @@ impl Client {
             0
         };
         let padding = self.physical_padding();
-        let Some(content_area) = content_rect(
+        let active_right_bar = self.compute_tab_ssh_browser_width(
+            self.active,
+            size,
+            chrome_metrics.cell,
+            scale,
+            left_bar_width,
+        );
+        let Some(active_content_area) = content_rect(
             size,
             left_bar_width,
+            active_right_bar,
             top_bar_height,
             bar_height,
             padding,
@@ -2556,17 +2780,38 @@ impl Client {
         ) else {
             return;
         };
-        if GridGeometry::fit(content_area.size, metrics.cell).is_none() {
+        if GridGeometry::fit(active_content_area.size, metrics.cell).is_none() {
             return;
         }
-        self.content_area = content_area;
+        self.content_area = active_content_area;
         self.painter.set_metrics(metrics);
         self.painter.resize(size);
         let divider = self.divider_thickness();
         let gutter = self.block_gutter();
+        let tab_areas: Vec<PixelRect> = (0..self.tabs.len())
+            .map(|index| {
+                let right_bar = self.compute_tab_ssh_browser_width(
+                    index,
+                    size,
+                    chrome_metrics.cell,
+                    scale,
+                    left_bar_width,
+                );
+                content_rect(
+                    size,
+                    left_bar_width,
+                    right_bar,
+                    top_bar_height,
+                    bar_height,
+                    padding,
+                    metrics.cell,
+                )
+                .unwrap_or(active_content_area)
+            })
+            .collect();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             tab.reflow(
-                content_area,
+                tab_areas[index],
                 divider,
                 metrics.cell,
                 gutter,
@@ -2576,8 +2821,152 @@ impl Client {
         self.reflow_tab_bar();
         let pane = self.tabs[self.active].focused_pane_mut();
         pane.invalidate_ime_area();
-        pane.update_ime_area();
+        self.overlay_ime_area.invalidate();
+        self.sync_active_ime_area();
         self.window.request_redraw();
+    }
+
+    pub(super) fn sync_active_ime_area(&mut self) {
+        if !self.ime_enabled {
+            return;
+        }
+        if self.command_palette.is_some() {
+            self.update_palette_ime_area();
+            return;
+        }
+        if self.ssh_browser().open && self.ssh_browser().prompt.is_some() {
+            self.update_ssh_prompt_ime_area();
+            return;
+        }
+        self.tabs[self.active].focused_pane_mut().update_ime_area();
+    }
+
+    fn apply_overlay_ime_rect(&mut self, origin: PixelPosition, size: PixelSize) {
+        let surface = self.window.inner_size();
+        let Some(clamped) = ime::clamp_to_surface(origin, size, surface.width, surface.height)
+        else {
+            return;
+        };
+        let scale = self.window.scale_factor();
+        if self
+            .overlay_ime_area
+            .record_if_changed(clamped.origin, clamped.size, scale)
+        {
+            self.tabs[self.active]
+                .focused_pane_mut()
+                .invalidate_ime_area();
+            self.window.set_ime_cursor_area(
+                PhysicalPosition::new(clamped.origin.x as i32, clamped.origin.y as i32),
+                PhysicalSize::new(clamped.size.width.get(), clamped.size.height.get()),
+            );
+        }
+    }
+
+    fn update_ssh_prompt_ime_area(&mut self) {
+        let Some(prompt_rect) = self.ssh_browser().layout.prompt_rect else {
+            return;
+        };
+        let Some(prompt) = self.ssh_browser().prompt.as_ref() else {
+            return;
+        };
+        let layout = &self.ssh_browser().layout;
+        let cell = self.painter.chrome_metrics().cell;
+        let cell_w = cell.width.get().max(1);
+        let icon_sz = layout
+            .icon_size
+            .min(prompt_rect.size.height.get().saturating_sub(6).max(10));
+        let text_x = prompt_rect.origin.x + layout.item_gap + icon_sz + layout.item_gap;
+        let text_avail = prompt_rect
+            .origin
+            .x
+            .saturating_add(prompt_rect.size.width.get())
+            .saturating_sub(layout.item_gap)
+            .saturating_sub(text_x);
+        let cursor_byte = prompt.cursor.min(prompt.text.len());
+        let cols =
+            ime::display_width(&prompt.text[..cursor_byte]) + ime::display_width(&prompt.preedit);
+        let offset_px = (cols as u32).saturating_mul(cell_w).min(text_avail);
+        let origin = PixelPosition {
+            x: text_x.saturating_add(offset_px),
+            y: prompt_rect.origin.y,
+        };
+        let size = PixelSize {
+            width: NonZeroU32::new(cell_w).unwrap(),
+            height: prompt_rect.size.height,
+        };
+        self.apply_overlay_ime_rect(origin, size);
+    }
+
+    fn update_palette_ime_area(&mut self) {
+        let Some((layout, _)) = self.palette_layout() else {
+            return;
+        };
+        let Some(palette) = self.command_palette.as_ref() else {
+            return;
+        };
+        let cell = self.painter.metrics().cell;
+        let cell_w = cell.width.get().max(1);
+        let prefix_cols = palette.breadcrumb.map_or(0, |b| ime::display_width(b) + 3);
+        let text_cols =
+            prefix_cols + ime::display_width(&palette.query) + ime::display_width(&palette.preedit);
+        let offset_px = (text_cols as u32)
+            .saturating_mul(cell_w)
+            .min(layout.input_max_w);
+        let origin = PixelPosition {
+            x: layout.input_origin.x.saturating_add(offset_px),
+            y: layout.input_origin.y,
+        };
+        let size = PixelSize {
+            width: NonZeroU32::new(cell_w).unwrap(),
+            height: cell.height,
+        };
+        self.apply_overlay_ime_rect(origin, size);
+    }
+
+    pub(super) fn recompute_active_content_area(&mut self) {
+        let size = self.painter.size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let scale = self.window.scale_factor();
+        let metrics = self.painter.metrics();
+        let chrome_cell = self.painter.chrome_metrics().cell;
+        let top_bar_height =
+            titlebar::Layout::height(size, chrome_cell, scale, self.mode == TerminalMode::Modern);
+        let left_bar_width = titlebar::Layout::compute_sidebar_width(
+            size,
+            chrome_cell,
+            scale,
+            self.mode == TerminalMode::Modern,
+            self.tab_position,
+            self.sidebar_collapsed,
+            self.sidebar_width_cells,
+        );
+        let bar_height = if self.mode == TerminalMode::Classic {
+            tab_bar::Layout::height(size, metrics.cell, self.tabs.len())
+        } else {
+            0
+        };
+        let right_bar = self.compute_tab_ssh_browser_width(
+            self.active,
+            size,
+            chrome_cell,
+            scale,
+            left_bar_width,
+        );
+        let padding = self.physical_padding();
+        if let Some(area) = content_rect(
+            size,
+            left_bar_width,
+            right_bar,
+            top_bar_height,
+            bar_height,
+            padding,
+            metrics.cell,
+        ) && GridGeometry::fit(area.size, metrics.cell).is_some()
+        {
+            self.content_area = area;
+        }
     }
 
     fn draw(&mut self) -> Result<()> {
@@ -2614,6 +3003,7 @@ impl Client {
             let focused = self.focused
                 && self.confirm.is_none()
                 && self.command_palette.is_none()
+                && !active_tab.ssh_browser.focused
                 && pane.id == active_tab.focused;
             if pane.vi.is_some() || pane.search.is_some() || pane.hints.is_some() || !focused {
                 frame.cursor_appearance.visible = false;
@@ -2691,9 +3081,16 @@ impl Client {
                     palette: &self.palette,
                     hovered: self.titlebar_hovered,
                     maximized: self.window.is_maximized(),
+                    ssh_browser_open: active_tab.ssh_browser.open,
                     background_opacity: self.painter.background_opacity(),
                     palette_shortcut: &palette_shortcut,
                     new_tab_shortcut: &new_tab_shortcut,
+                    scale,
+                }),
+                ssh_browser: active_tab.ssh_browser.open.then(|| ssh::BrowserView {
+                    browser: &active_tab.ssh_browser,
+                    palette: &self.palette,
+                    background_opacity: self.painter.background_opacity(),
                     scale,
                 }),
                 tab_bar: tab_bar::View {
@@ -2715,12 +3112,16 @@ fn physical_padding(logical: u32, scale: f64) -> u32 {
 fn content_rect(
     size: PhysicalSize<u32>,
     left_bar_width: u32,
+    right_bar_width: u32,
     top_bar_height: u32,
     bottom_bar_height: u32,
     padding: u32,
     cell: PixelSize,
 ) -> Option<PixelRect> {
-    let available_width = size.width.saturating_sub(left_bar_width);
+    let available_width = size
+        .width
+        .saturating_sub(left_bar_width)
+        .saturating_sub(right_bar_width);
     let available_height = size
         .height
         .saturating_sub(top_bar_height)

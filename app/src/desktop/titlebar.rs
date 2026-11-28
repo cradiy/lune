@@ -6,8 +6,6 @@ use std::num::NonZeroU32;
 use std::time::Instant;
 
 use lune_terminal::{Palette, PixelPosition, PixelSize};
-use lune_text::WidthPolicy;
-use unicode_segmentation::UnicodeSegmentation;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::ResizeDirection;
 
@@ -167,6 +165,7 @@ pub(super) enum TitlebarAction {
     CommandPalette,
     CommandBar,
     ToggleSidebar,
+    ToggleSshBrowser,
     SelectTab(usize),
     CloseTab(usize),
     NewTab,
@@ -379,6 +378,7 @@ pub(super) struct View<'a> {
     pub(super) palette: &'a Palette,
     pub(super) hovered: Option<TitlebarAction>,
     pub(super) maximized: bool,
+    pub(super) ssh_browser_open: bool,
     pub(super) background_opacity: f32,
     pub(super) palette_shortcut: &'a str,
     pub(super) new_tab_shortcut: &'a str,
@@ -512,6 +512,25 @@ impl Layout {
                 cursor_x = cursor_x.saturating_sub(control_gap);
             }
             right_limit = cursor_x;
+        }
+
+        // Right-aligned SSH Files drawer toggle button (left of window controls).
+        if right_limit >= pad_x.saturating_add(btn_size)
+            && let Some(side) = NonZeroU32::new(btn_size)
+        {
+            let ssh_x = right_limit.saturating_sub(btn_size);
+            self.buttons.push(ButtonSlot {
+                action: TitlebarAction::ToggleSshBrowser,
+                rect: PixelRect {
+                    origin: PixelPosition { x: ssh_x, y: btn_y },
+                    size: PixelSize {
+                        width: side,
+                        height: side,
+                    },
+                },
+                circular: false,
+            });
+            right_limit = ssh_x.saturating_sub(metrics.item_gap);
         }
 
         // Left-aligned Lune logo button (opens Command Palette).
@@ -989,34 +1008,6 @@ impl Layout {
     }
 }
 
-/// Tail-truncates long paths or titles (`…/dir/name`) so the rightmost segment stays visible.
-pub(super) fn title_tail(title: &str, max_cells: u32) -> std::borrow::Cow<'_, str> {
-    if max_cells == 0 {
-        return std::borrow::Cow::Borrowed("");
-    }
-    let total: u32 = title
-        .graphemes(true)
-        .map(|g| WidthPolicy::Narrow.columns(g) as u32)
-        .sum();
-    if total <= max_cells {
-        return std::borrow::Cow::Borrowed(title);
-    }
-    if max_cells == 1 {
-        return std::borrow::Cow::Borrowed("…");
-    }
-    let mut used = 1u32;
-    let mut start = title.len();
-    for (offset, grapheme) in title.grapheme_indices(true).rev() {
-        let cells = WidthPolicy::Narrow.columns(grapheme) as u32;
-        if used.saturating_add(cells) > max_cells {
-            break;
-        }
-        used = used.saturating_add(cells);
-        start = offset;
-    }
-    std::borrow::Cow::Owned(format!("…{}", &title[start..]))
-}
-
 /// Detects outer window edges for borderless Wayland mouse resizing.
 pub(super) fn edge_resize_direction(
     pos: PhysicalPosition<f64>,
@@ -1067,7 +1058,6 @@ mod tests {
     use super::super::wayland_decorations::WindowButtons;
     use super::{
         Layout, ReflowParams, SpringSlot, TitlebarAction, TitlebarMetrics, edge_resize_direction,
-        title_tail,
     };
 
     fn test_cell(w: u32, h: u32) -> PixelSize {
@@ -1187,7 +1177,6 @@ mod tests {
             )),
             Some(TitlebarAction::SelectTab(1))
         );
-        assert_eq!(title_tail("/very/long/path/lune", 10), "…path/lune");
 
         layout.reflow(
             ReflowParams {

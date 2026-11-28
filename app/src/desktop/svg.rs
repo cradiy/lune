@@ -22,6 +22,15 @@ pub(super) mod icons {
     pub(in crate::desktop) const SIDEBAR: &str = include_str!("icons/sidebar.svg");
     pub(in crate::desktop) const COPY: &str = include_str!("icons/copy.svg");
     pub(in crate::desktop) const PLAY: &str = include_str!("icons/play.svg");
+    pub(in crate::desktop) const FOLDER: &str = include_str!("icons/folder.svg");
+    pub(in crate::desktop) const FILE: &str = include_str!("icons/file.svg");
+    pub(in crate::desktop) const LINK: &str = include_str!("icons/link.svg");
+    pub(in crate::desktop) const REFRESH: &str = include_str!("icons/refresh.svg");
+    pub(in crate::desktop) const ARROW_UP: &str = include_str!("icons/arrow-up.svg");
+    pub(in crate::desktop) const EYE: &str = include_str!("icons/eye.svg");
+    pub(in crate::desktop) const UPLOAD: &str = include_str!("icons/upload.svg");
+    pub(in crate::desktop) const FOLDER_PLUS: &str = include_str!("icons/folder-plus.svg");
+    pub(in crate::desktop) const PENCIL: &str = include_str!("icons/pencil.svg");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +225,15 @@ mod tests {
             icons::SIDEBAR,
             icons::COPY,
             icons::PLAY,
+            icons::FOLDER,
+            icons::FILE,
+            icons::LINK,
+            icons::REFRESH,
+            icons::ARROW_UP,
+            icons::EYE,
+            icons::UPLOAD,
+            icons::FOLDER_PLUS,
+            icons::PENCIL,
         ] {
             let raster = cache.rasterize(svg, 24, 24, SvgMode::Mask).unwrap();
             assert!(raster.rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
