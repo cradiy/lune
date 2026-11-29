@@ -70,7 +70,7 @@ impl Client {
                 == lune_terminal::ScreenBuffer::Primary,
         };
         self.command_palette = Some(CommandPalette::new(&ctx));
-        self.window.set_ime_allowed(self.focused);
+        self.sync_ime_allowed();
         self.overlay_ime_area.invalidate();
         self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
@@ -87,7 +87,7 @@ impl Client {
         self.dragging_divider = None;
         self.context_menu = None;
         self.command_palette = Some(CommandPalette::for_rename_tab(index, initial));
-        self.window.set_ime_allowed(self.focused);
+        self.sync_ime_allowed();
         self.overlay_ime_area.invalidate();
         self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
@@ -124,8 +124,7 @@ impl Client {
             self.overlay_ime_area.invalidate();
             let pane = self.tabs[self.active].focused_pane_mut();
             pane.invalidate_ime_area();
-            self.window
-                .set_ime_allowed(self.focused && pane.allows_ime());
+            self.sync_ime_allowed();
             self.sync_active_ime_area();
             self.painter.invalidate_overlay();
             self.update_cursor_icon();
@@ -955,7 +954,7 @@ impl Client {
                 dialog.hovered = hovered;
             }
         }
-        self.window.set_ime_allowed(false);
+        self.sync_ime_allowed();
         self.painter.reset_cursor_motion();
         self.painter.invalidate_overlay();
         self.update_cursor_icon();
@@ -967,8 +966,7 @@ impl Client {
             self.overlay_ime_area.invalidate();
             let pane = self.tabs[self.active].focused_pane_mut();
             pane.invalidate_ime_area();
-            self.window
-                .set_ime_allowed(self.focused && pane.allows_ime());
+            self.sync_ime_allowed();
             self.sync_active_ime_area();
             self.painter.invalidate_overlay();
             self.update_cursor_icon();
@@ -1019,9 +1017,8 @@ impl Client {
                 }
                 let focused_pane = self.tabs[self.active].focused_pane_mut();
                 focused_pane.invalidate_ime_area();
-                self.window
-                    .set_ime_allowed(self.focused && focused_pane.allows_ime());
-                focused_pane.update_ime_area();
+                self.sync_ime_allowed();
+                self.tabs[self.active].focused_pane_mut().update_ime_area();
                 self.window.request_redraw();
             }
             confirm::ConfirmTarget::DeleteRemote { pane, path, is_dir } => {

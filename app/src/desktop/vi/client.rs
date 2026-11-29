@@ -25,7 +25,7 @@ impl Pane {
         let vi = Mode::new(screen.active_buffer(), screen.viewport(), self.vi_columns());
         self.vi = Some(vi);
         log::debug!("Entered Vi mode");
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.clear_preedit();
         self.redraw_vi();
     }
@@ -39,7 +39,7 @@ impl Pane {
         }
         self.vi = None;
         log::debug!("Left Vi mode");
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.clear_preedit();
         self.follow_output();
         self.redraw_vi();

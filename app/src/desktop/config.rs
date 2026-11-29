@@ -408,6 +408,8 @@ pub(super) struct Config {
     pub(super) clipboard_write: ClipboardPolicy,
     pub(super) clipboard_read: ClipboardPolicy,
     pub(super) notifications: NotificationPolicy,
+    pub(super) log_to_file: bool,
+    pub(super) log_dir: Option<PathBuf>,
     pub(super) keybinds: Vec<Keybind>,
 }
 
@@ -457,6 +459,8 @@ impl Default for Config {
             clipboard_write: ClipboardPolicy::Allow,
             clipboard_read: ClipboardPolicy::Deny,
             notifications: NotificationPolicy::Unfocused,
+            log_to_file: true,
+            log_dir: None,
             keybinds: Vec::new(),
         }
     }
@@ -577,6 +581,9 @@ impl Config {
                 Ok(())
             } else if key == "background-image" {
                 config.background_image = resolve_image_path(directory, value)?;
+                Ok(())
+            } else if key == "log-dir" {
+                config.log_dir = resolve_log_dir(directory, value)?;
                 Ok(())
             } else {
                 config.set(key, value)
@@ -773,6 +780,11 @@ impl Config {
                     .parse()
                     .map_err(|_| "copy-on-select must be true or false")?;
             }
+            "log-to-file" => {
+                self.log_to_file = value
+                    .parse()
+                    .map_err(|_| "log-to-file must be true or false")?;
+            }
             "keybind" => {
                 self.keybinds.push(shortcuts::parse_keybind(value)?);
             }
@@ -804,6 +816,35 @@ fn resolve_image_path(directory: &Path, value: &str) -> Result<Option<PathBuf>, 
         return Ok(Some(home.join(rest)));
     }
     let path = PathBuf::from(value);
+    if path.is_absolute() || directory.as_os_str().is_empty() {
+        Ok(Some(path))
+    } else {
+        Ok(Some(directory.join(path)))
+    }
+}
+
+fn resolve_log_dir(directory: &Path, value: &str) -> Result<Option<PathBuf>, &'static str> {
+    if value.chars().any(char::is_control) {
+        return Err("log-dir must be a directory path or default");
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return Ok(None);
+    }
+    if trimmed == "~" {
+        let home = absolute_env_path("HOME")
+            .ok_or("HOME must be an absolute path to expand '~' in log-dir")?;
+        return Ok(Some(home));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = absolute_env_path("HOME")
+            .ok_or("HOME must be an absolute path to expand '~' in log-dir")?;
+        return Ok(Some(home.join(rest)));
+    }
+    let path = PathBuf::from(trimmed);
     if path.is_absolute() || directory.as_os_str().is_empty() {
         Ok(Some(path))
     } else {
@@ -1276,5 +1317,40 @@ env = -\n",
             assert_eq!(parsed.errors.len(), 1);
             assert_eq!(parsed.config.scroll_multiplier, 1);
         }
+    }
+
+    #[test]
+    fn parses_logging_config_defaults_and_overrides() {
+        let defaults = Config::default();
+        assert!(defaults.log_to_file);
+        assert_eq!(defaults.log_dir, None);
+
+        let loaded = Config::parse(
+            "lune.conf",
+            "\
+log-to-file = false\n\
+log-dir = /tmp/lune-custom-logs\n\
+log-dir = logs\n\
+log-dir = default\n\
+log-dir = auto\n\
+log-dir =\n\
+log-dir = /var/tmp/lune-logs\n\
+log-to-file = maybe\n",
+            Path::new("/etc/lune"),
+        );
+        assert!(!loaded.config.log_to_file);
+        assert_eq!(
+            loaded.config.log_dir,
+            Some(std::path::PathBuf::from("/var/tmp/lune-logs"))
+        );
+        assert_eq!(loaded.errors.len(), 1, "{:?}", loaded.errors);
+
+        let rel = Config::parse("lune.conf", "log-dir = logs\n", Path::new("/etc/lune"));
+        assert!(rel.errors.is_empty(), "{:?}", rel.errors);
+        assert_eq!(
+            rel.config.log_dir,
+            Some(std::path::PathBuf::from("/etc/lune/logs"))
+        );
+        assert!(rel.config.log_to_file);
     }
 }

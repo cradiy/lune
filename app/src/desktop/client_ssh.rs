@@ -105,8 +105,7 @@ impl Client {
         self.overlay_ime_area.invalidate();
         let pane = self.tabs[self.active].focused_pane_mut();
         pane.invalidate_ime_area();
-        self.window
-            .set_ime_allowed(self.focused && self.confirm.is_none() && pane.allows_ime());
+        self.sync_ime_allowed();
         self.sync_active_ime_area();
     }
 
@@ -406,7 +405,7 @@ impl Client {
         let browser = self.ssh_browser_mut();
         browser.prompt = Some(prompt);
         browser.focused = true;
-        self.window.set_ime_allowed(self.focused);
+        self.sync_ime_allowed();
         self.reflow_ssh_browser();
         self.overlay_ime_area.invalidate();
         self.sync_active_ime_area();
@@ -1312,7 +1311,7 @@ impl Client {
         self.context_menu = None;
         self.dragging_divider = None;
         self.command_palette = Some(super::palette::CommandPalette::for_ssh_connect(entries));
-        self.window.set_ime_allowed(self.focused);
+        self.sync_ime_allowed();
         self.overlay_ime_area.invalidate();
         self.sync_active_ime_area();
         self.painter.reset_cursor_motion();

@@ -49,6 +49,7 @@ mod ime;
 mod input;
 pub mod ipc;
 mod ligature;
+pub(crate) mod logging;
 mod notify;
 mod paint;
 mod palette;
@@ -68,6 +69,7 @@ mod theme;
 mod titlebar;
 mod url;
 mod vi;
+mod wayland_activation;
 mod wayland_blur;
 mod wayland_decorations;
 
@@ -85,7 +87,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::platform::wayland::{EventLoopBuilderExtWayland, WindowAttributesExtWayland};
 use winit::window::{CursorIcon, Fullscreen, ImePurpose, ResizeDirection, Theme, Window, WindowId};
 
@@ -146,6 +148,10 @@ enum Event {
     ConfigSave,
     IpcCommand(ipc::IpcCommand),
     AppMenuAction(Action),
+    NotificationActivated {
+        pane_id: PaneId,
+        activation_token: Option<String>,
+    },
 }
 
 pub fn run(mut options: LaunchOptions) -> Result<()> {
@@ -169,6 +175,15 @@ pub fn run(mut options: LaunchOptions) -> Result<()> {
     }
     let config_source = ConfigSource::from_option(options.config.take());
     let loaded = Config::load(&config_source);
+    let log_path = logging::configure(loaded.config.log_to_file, loaded.config.log_dir.as_deref());
+    log::info!(
+        "Starting {} (pid={}, log={})",
+        cli::VERSION_TEXT,
+        std::process::id(),
+        log_path
+            .as_deref()
+            .map_or_else(|| "stderr".to_owned(), |path| path.display().to_string())
+    );
     let startup_notice = config::format_errors(&loaded.errors);
     let event_loop = EventLoop::<Event>::with_user_event()
         .with_wayland()
@@ -256,6 +271,11 @@ impl App {
         }
         if !force && loaded.config == self.config {
             return;
+        }
+        if self.config.log_to_file != loaded.config.log_to_file
+            || self.config.log_dir != loaded.config.log_dir
+        {
+            logging::configure(loaded.config.log_to_file, loaded.config.log_dir.as_deref());
         }
         if let Some(client) = &mut self.client {
             client.apply_config(&self.config, &loaded.config, self.system_theme, force);
@@ -527,6 +547,13 @@ impl ApplicationHandler<Event> for App {
                 client.run_shortcut(event_loop, action);
                 Ok(())
             }
+            Event::NotificationActivated {
+                pane_id,
+                activation_token,
+            } => {
+                client.activate_notification(pane_id, activation_token);
+                Ok(())
+            }
             Event::ButtonLayout(_)
             | Event::ConfigReload(_)
             | Event::ConfigSave
@@ -545,10 +572,11 @@ impl ApplicationHandler<Event> for App {
 
 struct Client {
     // Declared before `window` so guest Wayland queues (`AppMenu`, `BackgroundBlur`,
-    // and `DataDevice`) clean up and stop before `window`'s `wl_display` and
-    // `xdg_toplevel` are destroyed.
+    // `WindowActivation`, and `DataDevice`) clean up and stop before `window`'s
+    // `wl_display` and `xdg_toplevel` are destroyed.
     app_menu: Option<app_menu::AppMenu>,
     blur: Option<wayland_blur::BackgroundBlur>,
+    activation: Option<wayland_activation::WindowActivation>,
     clipboard: Option<clipboard::DataDevice>,
     ipc: Option<ipc::IpcServer>,
     window: Arc<Window>,
@@ -597,6 +625,8 @@ struct Client {
     modifiers: ModifiersState,
     focused: bool,
     ime_enabled: bool,
+    ime_allow: ime::ImeAllowGate,
+    dispatching_key: Option<PhysicalKey>,
     overlay_ime_area: ime::ImeAreaCache,
     pointer: Option<PhysicalPosition<f64>>,
     dragging_divider: Option<Divider>,
@@ -749,6 +779,7 @@ impl Client {
         let grid = GridGeometry::fit(initial_text_size, cell)
             .ok_or_else(|| io::Error::other("The terminal grid does not fit the Wayland window"))?;
         let blur = wayland_blur::BackgroundBlur::attach(&window);
+        let activation = wayland_activation::WindowActivation::attach(&window);
         let clipboard = clipboard::DataDevice::attach(&window);
         let ipc = ipc::IpcServer::start(proxy.clone());
         let (palette, scheme) = config.theme.palette(selected_theme);
@@ -790,7 +821,7 @@ impl Client {
         log::info!("Wayland terminal ready");
         let notifier = match config.notifications {
             NotificationPolicy::Deny => None,
-            _ => match Notifier::start() {
+            _ => match Notifier::start(proxy.clone(), app_id.to_owned()) {
                 Ok(notifier) => Some(notifier),
                 Err(error) => {
                     log::warn!("Could not start desktop notifications: {error}");
@@ -805,6 +836,7 @@ impl Client {
         let mut client = Self {
             app_menu: None,
             blur,
+            activation,
             clipboard,
             ipc,
             window,
@@ -865,6 +897,8 @@ impl Client {
             modifiers: ModifiersState::empty(),
             focused: false,
             ime_enabled: false,
+            ime_allow: ime::ImeAllowGate::new(true),
+            dispatching_key: None,
             overlay_ime_area: ime::ImeAreaCache::default(),
             pointer: None,
             dragging_divider: None,
@@ -1011,6 +1045,37 @@ impl Client {
         Ok(id)
     }
 
+    pub(super) fn desired_ime_allowed(&self) -> bool {
+        if !self.focused || self.confirm.is_some() {
+            return false;
+        }
+        let allow_prompt_ime = self.ssh_browser().open && self.ssh_browser().prompt.is_some();
+        self.command_palette.is_some()
+            || allow_prompt_ime
+            || self.tabs[self.active].focused_pane().allows_ime()
+    }
+
+    pub(super) fn apply_ime_allowed(&mut self, allowed: bool) {
+        self.overlay_ime_area.invalidate();
+        self.tabs[self.active]
+            .focused_pane_mut()
+            .invalidate_ime_area();
+        self.window.set_ime_allowed(allowed);
+    }
+
+    pub(super) fn sync_ime_allowed(&mut self) {
+        let desired = self.desired_ime_allowed();
+        if let Some(allowed) = self.ime_allow.sync(desired) {
+            self.apply_ime_allowed(allowed);
+        }
+    }
+
+    pub(super) fn reset_ime_allowed(&mut self) {
+        if self.ime_allow.force_disable(self.dispatching_key) {
+            self.apply_ime_allowed(false);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
         match event {
             WindowEvent::CloseRequested => {
@@ -1062,18 +1127,13 @@ impl Client {
             }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
-                let allow_prompt_ime =
-                    self.ssh_browser().open && self.ssh_browser().prompt.is_some();
+                if !focused {
+                    self.ime_allow.clear_keys();
+                }
                 let pane = self.tabs[self.active].focused_pane_mut();
                 pane.focus(focused);
                 pane.invalidate_ime_area();
-                self.window.set_ime_allowed(
-                    focused
-                        && self.confirm.is_none()
-                        && (self.command_palette.is_some()
-                            || allow_prompt_ime
-                            || pane.allows_ime()),
-                );
+                self.sync_ime_allowed();
                 if focused {
                     self.overlay_ime_area.invalidate();
                     self.sync_active_ime_area();
@@ -1110,42 +1170,54 @@ impl Client {
                 is_synthetic: false,
                 ..
             } => {
-                if self.confirm.is_some() {
-                    if event.state.is_pressed() {
-                        self.handle_confirm_key(event_loop, &event);
-                    }
-                    return Ok(());
-                }
-                if self.command_palette.is_some() {
-                    if event.state.is_pressed() {
-                        self.handle_palette_key(event_loop, &event);
-                    }
-                    return Ok(());
-                }
-                if self.context_menu.is_some() {
-                    if event.state.is_pressed() {
-                        self.handle_context_menu_key(event_loop, &event);
-                    }
-                    return Ok(());
-                }
-                if self.ssh_browser().open && self.ssh_browser().prompt.is_some() {
-                    if event.state.is_pressed() {
-                        self.handle_ssh_prompt_key(&event);
-                    }
-                    return Ok(());
-                }
                 if event.state.is_pressed() {
-                    self.key(event_loop, &event);
-                } else if self.tabs[self.active].broadcast_input
-                    && self.tabs[self.active].panes.len() > 1
-                {
-                    for pane in &mut self.tabs[self.active].panes {
-                        pane.key_release(&event);
+                    let is_modifier = ime::is_modifier_key(&event.logical_key);
+                    if self
+                        .ime_allow
+                        .on_key_press(event.physical_key, is_modifier, event.repeat)
+                    {
+                        return Ok(());
                     }
+                    let was_ime_desired = self.desired_ime_allowed();
+                    self.dispatching_key = (!is_modifier).then_some(event.physical_key);
+                    if self.confirm.is_some() {
+                        self.handle_confirm_key(event_loop, &event);
+                    } else if self.command_palette.is_some() {
+                        self.handle_palette_key(event_loop, &event);
+                    } else if self.context_menu.is_some() {
+                        self.handle_context_menu_key(event_loop, &event);
+                    } else if self.ssh_browser().open && self.ssh_browser().prompt.is_some() {
+                        self.handle_ssh_prompt_key(&event);
+                    } else {
+                        self.key(event_loop, &event);
+                    }
+                    self.dispatching_key = None;
+                    if !was_ime_desired && self.desired_ime_allowed() && !is_modifier {
+                        self.ime_allow.swallow_until_release(event.physical_key);
+                    }
+                    self.sync_ime_allowed();
                 } else {
-                    self.tabs[self.active]
-                        .focused_pane_mut()
-                        .key_release(&event);
+                    let (swallowed, ime_update) = self.ime_allow.on_key_release(event.physical_key);
+                    if let Some(allowed) = ime_update {
+                        self.apply_ime_allowed(allowed);
+                    }
+                    let modal_open = self.confirm.is_some()
+                        || self.command_palette.is_some()
+                        || self.context_menu.is_some()
+                        || (self.ssh_browser().open && self.ssh_browser().prompt.is_some());
+                    if !swallowed && !modal_open {
+                        if self.tabs[self.active].broadcast_input
+                            && self.tabs[self.active].panes.len() > 1
+                        {
+                            for pane in &mut self.tabs[self.active].panes {
+                                pane.key_release(&event);
+                            }
+                        } else {
+                            self.tabs[self.active]
+                                .focused_pane_mut()
+                                .key_release(&event);
+                        }
+                    }
                 }
             }
             WindowEvent::Ime(Ime::Enabled) => {
@@ -2521,7 +2593,8 @@ impl Client {
         if new.notifications == NotificationPolicy::Deny {
             self.notifier = None;
         } else if self.notifier.is_none() {
-            match Notifier::start() {
+            let app_id = self.custom_app_id.as_deref().unwrap_or("lune").to_owned();
+            match Notifier::start(self.proxy.clone(), app_id) {
                 Ok(notifier) => self.notifier = Some(notifier),
                 Err(error) => log::warn!("Could not start desktop notifications: {error}"),
             }
@@ -2682,6 +2755,9 @@ impl Client {
                 pane_idx += 1;
             }
             tab_idx += 1;
+        }
+        if self.focused {
+            self.sync_ime_allowed();
         }
         self.sync_active_ime_area();
         let focused_pane = self.tabs[self.active].focused_pane_mut();

@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use lune_terminal::{CellPosition, PixelPosition, PixelSize};
 use lune_text::WidthPolicy;
 use unicode_segmentation::UnicodeSegmentation;
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 
 use crate::PixelRect;
 
@@ -189,6 +190,126 @@ impl ImeAreaCache {
     }
 }
 
+/// Returns whether `key` is a modifier or lock key that does not generate character repeats.
+pub(super) fn is_modifier_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+        )
+    )
+}
+
+/// Coordinates `Window::set_ime_allowed` across keyboard-driven mode transitions.
+///
+/// Enabling Wayland `zwp_text_input_v3` synchronously inside a key-press handler can let the
+/// input method grab the matching key-release event before `wl_keyboard` sees it, leaving
+/// winit's client-side repeat timer running until the next keyboard event. Deferring
+/// `false -> true` transitions until the pressed non-modifier key releases avoids the grab
+/// race, while swallowing repeats and orphan releases for the modal-exit trigger key.
+#[derive(Debug)]
+pub(super) struct ImeAllowGate {
+    applied: bool,
+    desired: bool,
+    active_repeat_key: Option<PhysicalKey>,
+    swallowed_keys: Vec<PhysicalKey>,
+}
+
+impl ImeAllowGate {
+    pub(super) fn new(initial: bool) -> Self {
+        Self {
+            applied: initial,
+            desired: initial,
+            active_repeat_key: None,
+            swallowed_keys: Vec::new(),
+        }
+    }
+
+    pub(super) fn on_key_press(
+        &mut self,
+        key: PhysicalKey,
+        is_modifier: bool,
+        repeat: bool,
+    ) -> bool {
+        if repeat {
+            return self.swallowed_keys.contains(&key);
+        }
+        self.swallowed_keys.retain(|held| *held != key);
+        if !self.applied && !is_modifier {
+            self.active_repeat_key = Some(key);
+        }
+        false
+    }
+
+    pub(super) fn swallow_until_release(&mut self, key: PhysicalKey) {
+        if !self.swallowed_keys.contains(&key) {
+            self.swallowed_keys.push(key);
+        }
+    }
+
+    pub(super) fn on_key_release(&mut self, key: PhysicalKey) -> (bool, Option<bool>) {
+        let mut swallowed = false;
+        self.swallowed_keys.retain(|held| {
+            if *held == key {
+                swallowed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if self.active_repeat_key == Some(key) {
+            self.active_repeat_key = None;
+        }
+        let ime_update = if !self.applied && self.desired && self.active_repeat_key.is_none() {
+            self.applied = true;
+            Some(true)
+        } else {
+            None
+        };
+        (swallowed, ime_update)
+    }
+
+    pub(super) fn sync(&mut self, desired: bool) -> Option<bool> {
+        self.desired = desired;
+        if !desired {
+            if self.applied {
+                self.applied = false;
+                return Some(false);
+            }
+            return None;
+        }
+        if !self.applied && self.active_repeat_key.is_none() {
+            self.applied = true;
+            return Some(true);
+        }
+        None
+    }
+
+    pub(super) fn force_disable(&mut self, active_key: Option<PhysicalKey>) -> bool {
+        if let Some(key) = active_key {
+            self.active_repeat_key = Some(key);
+        }
+        if self.applied {
+            self.applied = false;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn clear_keys(&mut self) {
+        self.active_repeat_key = None;
+        self.swallowed_keys.clear();
+    }
+}
+
 /// Clamps an IME cursor rectangle in physical pixels to stay strictly inside
 /// the window surface dimensions.
 pub(super) fn clamp_to_surface(
@@ -229,6 +350,8 @@ fn graphemes_with_widths(text: &str) -> Vec<(usize, usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use winit::keyboard::KeyCode;
+
     use super::*;
 
     #[test]
@@ -292,5 +415,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clamped.origin, PixelPosition { x: 990, y: 580 });
+    }
+
+    #[test]
+    fn vi_exit_defers_ime_enable_until_key_release_and_swallows_repeats() {
+        let mut gate = ImeAllowGate::new(true);
+        assert_eq!(gate.sync(false), Some(false));
+        assert!(!gate.applied);
+
+        let key_j = PhysicalKey::Code(KeyCode::KeyJ);
+        let key_q = PhysicalKey::Code(KeyCode::KeyQ);
+
+        assert!(!gate.on_key_press(key_j, false, false));
+        assert!(!gate.on_key_press(key_j, false, true));
+        assert_eq!(gate.on_key_release(key_j), (false, None));
+
+        assert!(!gate.on_key_press(key_q, false, false));
+        gate.swallow_until_release(key_q);
+        assert_eq!(gate.sync(true), None);
+        assert!(!gate.applied);
+
+        assert!(gate.on_key_press(key_q, false, true));
+        assert_eq!(gate.on_key_release(key_q), (true, Some(true)));
+        assert!(gate.applied);
+
+        assert!(!gate.on_key_press(key_q, false, false));
+    }
+
+    #[test]
+    fn rollover_key_defers_ime_enable_until_latest_repeat_key_releases() {
+        let mut gate = ImeAllowGate::new(true);
+        assert_eq!(gate.sync(false), Some(false));
+
+        let key_q = PhysicalKey::Code(KeyCode::KeyQ);
+        let key_l = PhysicalKey::Code(KeyCode::KeyL);
+
+        assert!(!gate.on_key_press(key_q, false, false));
+        gate.swallow_until_release(key_q);
+        assert_eq!(gate.sync(true), None);
+
+        assert!(!gate.on_key_press(key_l, false, false));
+        assert_eq!(gate.on_key_release(key_q), (true, None));
+        assert!(!gate.applied);
+
+        assert_eq!(gate.on_key_release(key_l), (false, Some(true)));
+        assert!(gate.applied);
+    }
+
+    #[test]
+    fn ctrl_shift_space_exit_ignores_modifiers_and_enables_on_space_release() {
+        let mut gate = ImeAllowGate::new(true);
+        assert_eq!(gate.sync(false), Some(false));
+
+        let ctrl = PhysicalKey::Code(KeyCode::ControlLeft);
+        let shift = PhysicalKey::Code(KeyCode::ShiftLeft);
+        let space = PhysicalKey::Code(KeyCode::Space);
+
+        assert!(!gate.on_key_press(ctrl, true, false));
+        assert!(!gate.on_key_press(shift, true, false));
+        assert!(!gate.on_key_press(space, false, false));
+        gate.swallow_until_release(space);
+        assert_eq!(gate.sync(true), None);
+        assert!(!gate.applied);
+
+        assert_eq!(gate.on_key_release(space), (true, Some(true)));
+        assert!(gate.applied);
+    }
+
+    #[test]
+    fn focus_loss_clears_deferred_key_and_swallowed_state() {
+        let mut gate = ImeAllowGate::new(true);
+        assert_eq!(gate.sync(false), Some(false));
+
+        let key_q = PhysicalKey::Code(KeyCode::KeyQ);
+        assert!(!gate.on_key_press(key_q, false, false));
+        gate.swallow_until_release(key_q);
+        assert_eq!(gate.sync(true), None);
+
+        gate.clear_keys();
+        assert_eq!(gate.sync(false), None);
+        assert_eq!(gate.sync(true), Some(true));
+        assert!(gate.applied);
     }
 }

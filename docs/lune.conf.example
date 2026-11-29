@@ -91,6 +91,10 @@ clipboard-read = deny
 # notifications: unfocused | always | deny
 notifications = unfocused
 
+# Logging (daily log files: lune-YYYY-MM-DD.log, retains 14 days)
+log-to-file = true
+# log-dir = default
+
 # Custom keybind overrides: keybind = <combo>=<action>
 # Set action to "unbind" or "none" to remove a default binding.
 #

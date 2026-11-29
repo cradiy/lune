@@ -435,13 +435,6 @@ impl Pane {
         self.ime_area.invalidate();
     }
 
-    pub(super) fn set_ime_allowed(&mut self) {
-        if self.active {
-            self.ime_area.invalidate();
-            self.window.set_ime_allowed(self.allows_ime());
-        }
-    }
-
     pub(super) fn focus(&mut self, focused: bool) {
         self.push_input(Input::Focus(focused));
         if !focused {
@@ -912,7 +905,7 @@ impl Pane {
         if let Some(pos) = target {
             self.reveal_search_row(pos.row);
         }
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.update_ime_area();
         self.invalidate_overlay();
     }
@@ -1129,7 +1122,7 @@ impl Pane {
                 NotificationPolicy::Deny => false,
             };
             if allowed && let Some(notifier) = ctx.notifier {
-                notifier.send(desktop_note);
+                notifier.send(self.id, desktop_note);
             }
         }
         if let Some(write) = notifications.clipboard_write
@@ -1353,6 +1346,10 @@ impl Pane {
         }
     }
 
+    pub(super) fn has_preedit(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
     pub(super) fn set_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
         if self.preedit.set(text, cursor) {
             self.invalidate_overlay();
@@ -1535,14 +1532,14 @@ impl Pane {
         };
         self.hints = Some(mode);
         self.clear_preedit();
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.invalidate_overlay();
         true
     }
 
     pub(super) fn close_hints(&mut self) {
         if self.hints.take().is_some() {
-            self.set_ime_allowed();
+            self.invalidate_ime_area();
             self.update_ime_area();
             self.invalidate_overlay();
         }
@@ -1647,7 +1644,7 @@ impl Pane {
         if let Some(pos) = target {
             self.reveal_search_row(pos.row);
         }
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.update_ime_area();
         self.invalidate_overlay();
     }
@@ -1659,7 +1656,7 @@ impl Pane {
         let bar =
             search::SearchBar::open_vi(self.search_saved.as_ref(), direction, vi.cursor, vi.buffer);
         self.search = Some(bar);
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         self.update_ime_area();
         self.invalidate_overlay();
     }
@@ -1679,7 +1676,7 @@ impl Pane {
                 self.search_saved = Some(bar.into_saved(fallback));
             }
             self.clear_preedit();
-            self.set_ime_allowed();
+            self.invalidate_ime_area();
             self.update_ime_area();
             self.invalidate_overlay();
         }
@@ -1718,7 +1715,7 @@ impl Pane {
             }
         }
         self.clear_preedit();
-        self.set_ime_allowed();
+        self.invalidate_ime_area();
         if self.vi.is_some() {
             self.reveal_vi_cursor();
             self.update_vi_selection();

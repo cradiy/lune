@@ -19,6 +19,7 @@ pub use desktop::{
         parse_env as parse_cli,
     },
     ipc::{IpcCommand, list_sockets as list_ipc_sockets, send_command as send_ipc_command},
+    logging::{active_log_path, init as init_logging},
     run as run_desktop,
 };
 #[cfg(target_os = "linux")]

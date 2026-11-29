@@ -108,6 +108,37 @@ impl Client {
         self.activate_focused_pane();
     }
 
+    pub(super) fn activate_notification(
+        &mut self,
+        pane_id: PaneId,
+        activation_token: Option<String>,
+    ) {
+        if let Some(tab_idx) = self.tabs.iter().position(|tab| tab.pane(pane_id).is_some()) {
+            if tab_idx != self.active {
+                self.select_tab(tab_idx);
+            }
+            if self.tabs[self.active]
+                .zoomed
+                .is_some_and(|zoomed| zoomed != pane_id)
+            {
+                self.tabs[self.active].zoomed = None;
+                self.reflow_active_tab();
+            }
+            if self.tabs[self.active].focused != pane_id {
+                self.focus_pane(pane_id);
+            }
+        }
+        let activated = activation_token.as_deref().is_some_and(|token| {
+            self.activation
+                .as_ref()
+                .is_some_and(|activation| activation.activate(token))
+        });
+        if !activated && !self.focused {
+            self.window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
     pub(super) fn focus_pane_direction(&mut self, direction: SplitDirection) {
         if self.tabs[self.active].panes.len() <= 1 {
             return;
@@ -408,7 +439,18 @@ impl Client {
     }
 
     pub(super) fn activate_focused_pane(&mut self) {
-        self.window.set_ime_allowed(false);
+        let had_preedit = self
+            .tabs
+            .iter()
+            .any(|tab| tab.panes.iter().any(Pane::has_preedit));
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                pane.clear_preedit();
+            }
+        }
+        if had_preedit {
+            self.reset_ime_allowed();
+        }
         let focused_id = self.tabs[self.active].focused;
         for pane in &mut self.tabs[self.active].panes {
             pane.active = pane.id == focused_id;
@@ -418,7 +460,6 @@ impl Client {
         pane.ime_enabled = self.ime_enabled;
         pane.invalidate_ime_area();
         pane.pointer = self.pointer;
-        pane.set_ime_allowed();
         pane.update_ime_area();
         pane.update_hovered_hyperlink();
         if self.focused {
@@ -429,9 +470,7 @@ impl Client {
         if self.ssh_browser().open {
             self.sync_ssh_browser_session(false);
         }
-        if self.ssh_browser().prompt.is_some() {
-            self.window.set_ime_allowed(self.focused);
-        }
+        self.sync_ime_allowed();
         self.overlay_ime_area.invalidate();
         self.sync_active_ime_area();
         self.painter.reset_cursor_motion();
