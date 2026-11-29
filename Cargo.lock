@@ -1186,39 +1186,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lune"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "calloop",
- "calloop-wayland-source",
- "cosmic-text",
- "env_logger",
- "event-listener",
- "futures-lite",
- "guillotiere",
- "image",
- "libc",
- "log",
- "lune-pty",
- "lune-terminal",
- "lune-text",
- "pollster",
- "regex",
- "resvg",
- "unicode-segmentation",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-plasma",
- "wayland-scanner",
- "wgpu",
- "winit",
- "wl-clipboard-rs",
- "zbus",
-]
-
-[[package]]
 name = "lune-kitty-graphics"
 version = "0.1.0"
 dependencies = [
@@ -1253,6 +1220,39 @@ version = "0.1.0"
 dependencies = [
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "lune-tty"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "calloop",
+ "calloop-wayland-source",
+ "cosmic-text",
+ "env_logger",
+ "event-listener",
+ "futures-lite",
+ "guillotiere",
+ "image",
+ "libc",
+ "log",
+ "lune-pty",
+ "lune-terminal",
+ "lune-text",
+ "pollster",
+ "regex",
+ "resvg",
+ "unicode-segmentation",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-plasma",
+ "wayland-scanner",
+ "wgpu",
+ "winit",
+ "wl-clipboard-rs",
+ "zbus",
 ]
 
 [[package]]

@@ -2,7 +2,8 @@
 name = "lune-vt"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "Incremental VT protocol parsing"
 
 [[bench]]

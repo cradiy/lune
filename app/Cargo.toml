@@ -1,9 +1,14 @@
 [package]
-name = "lune"
+name = "lune-tty"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "A GPU-accelerated Wayland terminal emulator for Linux"
+readme = "../README.md"
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 default = ["desktop"]
@@ -16,6 +21,9 @@ desktop = [
 ]
 wgpu-renderer = ["dep:bytemuck", "dep:wgpu"]
 
+[lib]
+name = "lune"
+
 [[bin]]
 name = "lune"
 path = "src/main.rs"
@@ -27,8 +35,8 @@ harness = false
 required-features = ["desktop"]
 
 [dependencies]
-lune-terminal = { path = "../crates/terminal" }
-lune-pty = { path = "../crates/pty" }
+lune-terminal.workspace = true
+lune-pty.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -42,7 +50,7 @@ futures-lite = { version = "2", optional = true }
 guillotiere = { version = "0.7", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 log = { version = "0.4", optional = true }
-lune-text = { path = "../crates/text", optional = true }
+lune-text = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 regex = { version = "1", optional = true }
 resvg = { version = "0.46", default-features = false, optional = true }

@@ -2,7 +2,8 @@
 name = "lune-terminal"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "Terminal state and screen storage"
 
 [[bench]]
@@ -54,10 +55,10 @@ name = "reflow"
 harness = false
 
 [dependencies]
-lune-vt = { path = "../vt" }
-lune-text = { path = "../text" }
+lune-vt.workspace = true
+lune-text.workspace = true
 unicode-segmentation = "=1.13.3"
-lune-kitty-graphics = { path = "../kitty-graphics" }
+lune-kitty-graphics.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

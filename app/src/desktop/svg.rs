@@ -10,8 +10,7 @@ const RASTER_CACHE_CAPACITY: usize = 64;
 
 #[allow(dead_code)]
 pub(super) mod icons {
-    pub(in crate::desktop) const APP_LOGO: &str =
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/lune.svg"));
+    pub(in crate::desktop) const APP_LOGO: &str = include_str!("../../assets/lune.svg");
     pub(in crate::desktop) const SEARCH: &str = include_str!("icons/search.svg");
     pub(in crate::desktop) const PLUS: &str = include_str!("icons/plus.svg");
     pub(in crate::desktop) const CLOSE: &str = include_str!("icons/close.svg");

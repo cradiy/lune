@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const XTERM_KITTY_TERMINFO: &[u8] = include_bytes!("../../../assets/terminfo/x/xterm-kitty");
+const XTERM_KITTY_TERMINFO: &[u8] = include_bytes!("../../assets/terminfo/x/xterm-kitty");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShellKind {

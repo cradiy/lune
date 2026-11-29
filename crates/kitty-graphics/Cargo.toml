@@ -2,7 +2,8 @@
 name = "lune-kitty-graphics"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "Kitty terminal graphics protocol"
 
 [dependencies]
@@ -15,4 +16,4 @@ png = "0.18"
 rustix = { version = "1.1", features = ["fs", "process", "shm"] }
 
 [dev-dependencies]
-lune-vt = { path = "../vt" }
+lune-vt.workspace = true

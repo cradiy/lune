@@ -29,6 +29,7 @@ umask 0022
 #   ALLOW_MISSING_TOOLS  Set to "1" with linux-all to skip targets missing external tools
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_ICON="${ROOT_DIR}/app/assets/lune.svg"
 DIST_DIR="${DIST_DIR:-${ROOT_DIR}/dist}"
 PROFILE="${PROFILE:-release}"
 TARGET_TRIPLE="${TARGET_TRIPLE:-}"
@@ -47,7 +48,7 @@ fi
 PKG_NAME="lune"
 PKG_SUMMARY="GPU-accelerated Wayland terminal emulator"
 PKG_LICENSE="MIT"
-PKG_URL="https://github.com/lune-terminal/lune"
+PKG_URL="https://github.com/cradiy/lune"
 
 read_version() {
     awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "${ROOT_DIR}/app/Cargo.toml"
@@ -163,7 +164,7 @@ populate_usr_tree() {
     local prefix_root="$1"
     install -Dm0755 "${STAGED_BIN}" "${prefix_root}/bin/${PKG_NAME}"
     install -Dm0644 "${ROOT_DIR}/assets/lune.desktop" "${prefix_root}/share/applications/lune.desktop"
-    install -Dm0644 "${ROOT_DIR}/assets/lune.svg" "${prefix_root}/share/icons/hicolor/scalable/apps/lune.svg"
+    install -Dm0644 "${APP_ICON}" "${prefix_root}/share/icons/hicolor/scalable/apps/lune.svg"
     install -Dm0644 "${ROOT_DIR}/assets/completions/lune.bash" "${prefix_root}/share/bash-completion/completions/lune"
     install -Dm0644 "${ROOT_DIR}/assets/completions/_lune" "${prefix_root}/share/zsh/site-functions/_lune"
     install -Dm0644 "${ROOT_DIR}/assets/completions/lune.fish" "${prefix_root}/share/fish/vendor_completions.d/lune.fish"
@@ -275,7 +276,7 @@ build_rpm() {
 
     cp "${STAGED_BIN}" "${topdir}/SOURCES/${PKG_NAME}"
     cp "${ROOT_DIR}/assets/lune.desktop" "${topdir}/SOURCES/lune.desktop"
-    cp "${ROOT_DIR}/assets/lune.svg" "${topdir}/SOURCES/lune.svg"
+    cp "${APP_ICON}" "${topdir}/SOURCES/lune.svg"
     cp "${ROOT_DIR}/assets/completions/lune.bash" "${topdir}/SOURCES/lune.bash"
     cp "${ROOT_DIR}/assets/completions/_lune" "${topdir}/SOURCES/_lune"
     cp "${ROOT_DIR}/assets/completions/lune.fish" "${topdir}/SOURCES/lune.fish"
@@ -432,7 +433,7 @@ build_appimage() {
 
     populate_usr_tree "${appdir}/usr"
     cp "${ROOT_DIR}/assets/lune.desktop" "${appdir}/lune.desktop"
-    cp "${ROOT_DIR}/assets/lune.svg" "${appdir}/lune.svg"
+    cp "${APP_ICON}" "${appdir}/lune.svg"
     ln -sf "lune.svg" "${appdir}/.DirIcon"
 
     cat > "${appdir}/AppRun" <<'EOF'

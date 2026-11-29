@@ -1,5 +1,5 @@
 # Terminfo description for Lune (xterm-kitty compatible)
-# Compile with: tic -x -o assets/terminfo assets/terminfo/xterm-kitty.terminfo
+# Compile with: tic -x -o app/assets/terminfo app/assets/terminfo/xterm-kitty.terminfo
 xterm-kitty|Lune terminal (xterm-kitty compatible),
 	use=xterm-256color,
 	RGB,
