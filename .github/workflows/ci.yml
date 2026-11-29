@@ -7,26 +7,34 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing tag to build and attach to a draft release
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.release_tag }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   linux:
     name: Linux build and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      DIST_DIR: ${{ github.workspace }}/dist
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
           persist-credentials: false
 
       - name: Install stable Rust
@@ -45,17 +53,16 @@ jobs:
         run: ./target/release/lune --version
 
       - name: Install Linux packaging tools
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends libarchive-tools rpm squashfs-tools zstd
 
       - name: Build all Linux packages for the tag
-        if: github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         env:
           RUSTUP_TOOLCHAIN: stable
           CARGO_FLAGS: --locked
-          DIST_DIR: ${{ runner.temp }}/lune-packages
           APPIMAGE_RUNTIME: ${{ runner.temp }}/lune-appimage-runtime
         run: |
           curl --fail --silent --show-error --location --retry 3 \
@@ -66,11 +73,98 @@ jobs:
           ./scripts/package.sh linux-all
           (cd "$DIST_DIR" && sha256sum --check --strict -- *.sha256)
 
-      - name: Upload the Linux packages
-        if: github.ref_type == 'tag'
+      - name: Upload the Debian package
+        if: env.RELEASE_TAG != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: lune-linux-x86_64
-          path: ${{ runner.temp }}/lune-packages/
+          name: lune-linux-x86_64-deb
+          path: |
+            ${{ env.DIST_DIR }}/*.deb
+            ${{ env.DIST_DIR }}/*.deb.sha256
           if-no-files-found: error
           compression-level: 0
+
+      - name: Upload the RPM package
+        if: env.RELEASE_TAG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lune-linux-x86_64-rpm
+          path: |
+            ${{ env.DIST_DIR }}/*.rpm
+            ${{ env.DIST_DIR }}/*.rpm.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the Arch Linux package
+        if: env.RELEASE_TAG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lune-linux-x86_64-arch
+          path: |
+            ${{ env.DIST_DIR }}/*.pkg.tar.zst
+            ${{ env.DIST_DIR }}/*.pkg.tar.zst.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the tar package
+        if: env.RELEASE_TAG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lune-linux-x86_64-tar
+          path: |
+            ${{ env.DIST_DIR }}/*.tar.gz
+            ${{ env.DIST_DIR }}/*.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the AppImage
+        if: env.RELEASE_TAG != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lune-linux-x86_64-appimage
+          path: |
+            ${{ env.DIST_DIR }}/*.AppImage
+            ${{ env.DIST_DIR }}/*.AppImage.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  draft_release:
+    name: Create release draft
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    needs: linux
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          pattern: lune-linux-x86_64-*
+          path: ${{ runner.temp }}/lune-packages
+          merge-multiple: true
+
+      - name: Attach packages to the release draft
+        shell: bash
+        working-directory: ${{ runner.temp }}/lune-packages
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          packages=(*.deb *.rpm *.pkg.tar.zst *.tar.gz *.AppImage)
+          checksums=(*.sha256)
+          if [[ ${#packages[@]} != 5 || ${#checksums[@]} != 5 ]]; then
+            echo 'Expected five Linux packages and five checksums.' >&2
+            exit 1
+          fi
+          sha256sum --check --strict -- "${checksums[@]}"
+
+          if is_draft=$(gh release view --json isDraft --jq .isDraft -- "$RELEASE_TAG"); then
+            if [[ "$is_draft" != true ]]; then
+              echo "Release $RELEASE_TAG is already published." >&2
+              exit 1
+            fi
+            gh release upload --clobber -- "$RELEASE_TAG" "${packages[@]}" "${checksums[@]}"
+          else
+            gh release create --draft --verify-tag --title "$RELEASE_TAG" --generate-notes \
+              -- "$RELEASE_TAG" "${packages[@]}" "${checksums[@]}"
+          fi
