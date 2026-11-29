@@ -184,24 +184,43 @@ build_tar_gz() {
     local output="${DIST_DIR}/${stem}.tar.gz"
 
     populate_usr_tree "${stage}"
+    (cd "${stage}" && find bin share -type f -printf '%m %p\n' | LC_ALL=C sort > .lune-files)
     cat > "${stage}/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 umask 0022
 PREFIX="${PREFIX:-/usr/local}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-install -Dm0755 "${DIR}/bin/lune" "${PREFIX}/bin/lune"
-install -Dm0644 "${DIR}/share/applications/lune.desktop" "${PREFIX}/share/applications/lune.desktop"
-install -Dm0644 "${DIR}/share/icons/hicolor/scalable/apps/lune.svg" "${PREFIX}/share/icons/hicolor/scalable/apps/lune.svg"
-install -Dm0644 "${DIR}/share/bash-completion/completions/lune" "${PREFIX}/share/bash-completion/completions/lune"
-install -Dm0644 "${DIR}/share/zsh/site-functions/_lune" "${PREFIX}/share/zsh/site-functions/_lune"
-install -Dm0644 "${DIR}/share/fish/vendor_completions.d/lune.fish" "${PREFIX}/share/fish/vendor_completions.d/lune.fish"
-install -Dm0644 "${DIR}/share/nushell/vendor/autoload/lune.nu" "${PREFIX}/share/nushell/vendor/autoload/lune.nu"
-install -Dm0644 "${DIR}/share/man/man1/lune.1.gz" "${PREFIX}/share/man/man1/lune.1.gz"
-install -Dm0644 "${DIR}/share/licenses/lune/LICENSE" "${PREFIX}/share/licenses/lune/LICENSE"
+while IFS=' ' read -r mode path; do
+    install -D -m "${mode}" -- "${DIR}/${path}" "${PREFIX}/${path}"
+done < "${DIR}/.lune-files"
 echo "Installed lune to ${PREFIX}"
 EOF
-    chmod 0755 "${stage}/install.sh"
+    cat > "${stage}/uninstall.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+PREFIX="$(realpath -m -- "${PREFIX:-/usr/local}")"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+status=0
+while IFS=' ' read -r _ path; do
+    target="${PREFIX%/}/${path}"
+    if [[ ! -e "${target}" && ! -L "${target}" ]]; then
+        continue
+    fi
+    if [[ -L "${target}" || ! -f "${target}" || "$(realpath -- "${target}")" != "${target}" ]] ||
+        ! cmp -s -- "${DIR}/${path}" "${target}"; then
+        printf 'Kept %s because it differs from the package\n' "${target}" >&2
+        status=1
+        continue
+    fi
+    rm -f -- "${target}"
+done < "${DIR}/.lune-files"
+if [[ "${status}" == 0 ]]; then
+    echo "Uninstalled lune from ${PREFIX}"
+fi
+exit "${status}"
+EOF
+    chmod 0755 "${stage}/install.sh" "${stage}/uninstall.sh"
 
     log "Creating ${output}..."
     tar -C "${WORK_DIR}/tar" --owner=0 --group=0 -cf - "${stem}" | gzip -n -9 > "${output}"
